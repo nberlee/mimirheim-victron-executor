@@ -27,10 +27,10 @@ if [ -d "$ROOT/service" ]; then
 	touch "$ROOT/service/down"
 fi
 
-if [ -f "$RC_LOCAL" ] && grep -qF "$HOOK" "$RC_LOCAL"; then
+if [ -f "$RC_LOCAL" ] && grep -qxF "$HOOK" "$RC_LOCAL"; then
 	echo "removing the boot hook from $RC_LOCAL"
 	tmp=$(mktemp)
-	grep -vF "$HOOK" "$RC_LOCAL" > "$tmp"
+	grep -vxF "$HOOK" "$RC_LOCAL" > "$tmp"
 	cat "$tmp" > "$RC_LOCAL"
 	rm -f "$tmp"
 fi

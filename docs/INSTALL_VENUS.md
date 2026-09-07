@@ -1,6 +1,29 @@
 # Installing on Venus OS
 
-Everything lives in `/data/mimirheim-victron-executor/`, which survives firmware updates. The only thing placed outside it is the `/service` symlink the supervisor needs, and that is re-created at boot from `/data/rc.local`.
+Everything lives in `/data/mimirheim-victron-executor/`, which survives firmware updates. Two things are placed outside it: the `/service` symlink the supervisor needs, re-created at boot from `/data/rc.local`, and `/var/log/mimirheim-victron-executor/`, which the log service writes and neither update nor uninstall removes.
+
+## The short version
+
+There is a `justfile` that does all of this. It needs [just](https://just.systems), `jq`, `git`, `go` and an `ssh` client on the development machine, and nothing at all on the GX.
+
+```sh
+cp .deploy.env.example .deploy.env       # then edit: GX_HOST, GX_SSH_OPTS
+mkdir -p local && cp deploy/example-config.yaml local/config.yaml
+$EDITOR local/config.yaml                # section 4 below says what matters
+
+just probe          # read the GX, change nothing
+just prepare        # is this GX fit to deploy to? refuses if not
+just push-config    # configuration and password, validated on the device
+just deploy         # build, copy, install, restart, verify
+```
+
+`just deploy` is also the update: it replaces the binary and the service scripts, restarts, and then checks that the version now running is the one just built. It never touches `config.yaml` or the state file - configuration moves only through `just push-config`.
+
+`.deploy.env` and `local/` are outside version control, because they name your GX and hold your MQTT credentials.
+
+`just --list` shows the rest: `status`, `plan`, `logs`, `restart`, `stop`, `override-disable`, `go-live`, `go-dry`, `uninstall`.
+
+The sections below are the same steps by hand, and explain what each one is for.
 
 ## 1. Prerequisites
 
@@ -22,6 +45,7 @@ Elsewhere: Mimirheim running, with the home battery in its `batteries:` configur
 To check all of this at once, including the things this executor cannot know from the Victron sources alone, run the read-only probe:
 
 ```sh
+just probe                                  # or, without just:
 ssh root@<gx> 'sh -s' < deploy/gx-probe.sh
 ```
 

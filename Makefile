@@ -20,13 +20,19 @@ GO      := go
 GOFLAGS := -trimpath
 export CGO_ENABLED := 0
 
+
 .PHONY: all
 all: check build
 
 .PHONY: check
 check: fmt-check vet test
 
-.PHONY: build
+# These are deliberately phony. Deciding for ourselves whether a rebuild is
+# needed means getting it wrong - a file-list prerequisite misses a deleted
+# source, a changed ldflag, or a Go toolchain upgrade, and the result is a
+# stale binary shipped to a battery controller. `go build` keeps its own build
+# cache, so letting it decide is both correct and fast.
+.PHONY: build dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-linux-armv7
 build: dist/$(BINARY)-linux-amd64 dist/$(BINARY)-linux-arm64 dist/$(BINARY)-linux-armv7
 
 dist/$(BINARY)-linux-amd64:
@@ -69,5 +75,7 @@ clean:
 
 .PHONY: install-payload
 install-payload: build
-	@echo "Copy dist/$(BINARY)-linux-<arch>, deploy/example-config.yaml and deploy/venus-runit/"
-	@echo "to /data/mimirheim-victron-executor/ on the GX, then run install.sh there."
+	@echo "Use 'just deploy' to copy, install and verify in one step."
+	@echo "By hand: copy dist/$(BINARY)-linux-<arch>, deploy/example-config.yaml and"
+	@echo "deploy/venus-runit/ to /data/mimirheim-victron-executor/ on the GX, then run"
+	@echo "install.sh there. See docs/INSTALL_VENUS.md."

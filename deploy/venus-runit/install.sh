@@ -34,8 +34,10 @@ if [ ! -f "$ROOT/config.yaml" ]; then
 	exit 1
 fi
 
-# Refuse to install a configuration that would write to the GX before it has
-# been reviewed once in dry-run mode.
+# A configuration that cannot be parsed must not reach the supervisor. This
+# does not judge what the configuration asks for: an operator who has set
+# victron.dry_run to false has said what they want, and SAFETY.md is where
+# that decision is explained.
 if ! "$ROOT/$SERVICE_NAME" validate-config --config "$ROOT/config.yaml" >/dev/null; then
 	echo "error: $ROOT/config.yaml is not valid. Run:"
 	echo "  $ROOT/$SERVICE_NAME validate-config --config $ROOT/config.yaml"
@@ -44,10 +46,18 @@ fi
 
 log "installing the service directory in $SERVICE_DIR"
 mkdir -p "$SERVICE_DIR/log"
-cp "$HERE/run" "$SERVICE_DIR/run"
-cp "$HERE/finish" "$SERVICE_DIR/finish"
-cp "$HERE/log-run" "$SERVICE_DIR/log/run"
-chmod 755 "$SERVICE_DIR/run" "$SERVICE_DIR/finish" "$SERVICE_DIR/log/run"
+
+# Each script is written beside its target and moved into place, so that a
+# full filesystem or an interrupted install cannot leave the supervisor with a
+# truncated run script - which would stop the service from starting at all.
+install_script() { # install_script <source> <destination>
+	cp "$1" "$2.new"
+	chmod 755 "$2.new"
+	mv "$2.new" "$2"
+}
+install_script "$HERE/run" "$SERVICE_DIR/run"
+install_script "$HERE/finish" "$SERVICE_DIR/finish"
+install_script "$HERE/log-run" "$SERVICE_DIR/log/run"
 
 # A "down" file would keep the service stopped after installing; remove any
 # leftover from a previous uninstall.
@@ -64,10 +74,17 @@ ln -s "$SERVICE_DIR" "$SERVICE_LINK"
 HOOK="$ROOT/deploy/venus-runit/install.sh --quiet"
 if [ ! -f "$RC_LOCAL" ]; then
 	log "creating $RC_LOCAL"
-	printf '#!/bin/bash\n' > "$RC_LOCAL"
+	printf '#!/bin/sh\n' > "$RC_LOCAL"
 fi
 chmod 755 "$RC_LOCAL"
-if ! grep -qF "$HOOK" "$RC_LOCAL"; then
+# A file whose last line has no newline would otherwise get the hook appended
+# to the end of that command.
+if [ -s "$RC_LOCAL" ] && [ -n "$(tail -c 1 "$RC_LOCAL")" ]; then
+	printf '\n' >> "$RC_LOCAL"
+fi
+# Anchored, so that the hook mentioned in a comment or inside a longer command
+# is not mistaken for an installed one - and, in uninstall.sh, not deleted.
+if ! grep -qxF "$HOOK" "$RC_LOCAL"; then
 	log "adding the boot hook to $RC_LOCAL"
 	printf '%s\n' "$HOOK" >> "$RC_LOCAL"
 else

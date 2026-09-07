@@ -1,6 +1,11 @@
 # Build output
 /dist/
 
+# Deployment settings: names the GX and points at a configuration with
+# credentials in it. Never commit these.
+/.deploy.env
+/local/
+
 # Local configuration and state, which contain credentials and site data
 /config.yaml
 /config.local.yaml

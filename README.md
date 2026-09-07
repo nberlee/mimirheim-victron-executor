@@ -107,18 +107,28 @@ The override is persisted in the state file, so it also survives a restart.
 
 ## Installation on Venus OS
 
-See [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md). In short:
+See [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md). With [just](https://just.systems) on the development machine and nothing on the GX:
 
 ```sh
-# on the GX
-mkdir -p /data/mimirheim-victron-executor
-# copy the matching binary (check uname -m), config.yaml and deploy/
+cp .deploy.env.example .deploy.env       # then edit: GX_HOST, GX_SSH_OPTS
+mkdir -p local && cp deploy/example-config.yaml local/config.yaml && $EDITOR local/config.yaml
+
+just probe          # read the GX, change nothing
+just prepare        # is this GX fit to deploy to?
+just push-config    # configuration and password, validated on the device
+just deploy         # build, copy, install, restart, verify
+```
+
+`just deploy` is also the update, and it is what verifies afterwards that the version now running is the one just built. It never touches `config.yaml` or the state file. By hand:
+
+```sh
+# on the GX, with the matching binary (check uname -m), config.yaml and deploy/ copied in
 /data/mimirheim-victron-executor/deploy/venus-runit/install.sh
 svstat /service/mimirheim-victron-executor
 tail -F /var/log/mimirheim-victron-executor/current
 ```
 
-The install touches nothing outside `/data` except the `/service` symlink the supervisor needs, and it re-creates that symlink after a firmware update from `/data/rc.local`.
+The install touches nothing outside `/data` except the `/service` symlink the supervisor needs and `/var/log/mimirheim-victron-executor/`, where the log service writes. It re-creates that symlink after a firmware update from `/data/rc.local`.
 
 ## Rollback
 
@@ -146,6 +156,7 @@ Note that on v3.80 there is no `venus-dynamicess` process: Dynamic ESS is part o
 ```sh
 make check        # gofmt check, go vet, go test ./...
 make build        # linux/amd64, linux/arm64 and linux/arm/v7 binaries in dist/
+just --list       # the deployment recipes
 ```
 
 No cgo, three dependencies (paho MQTT, godbus, yaml), Go 1.26.
