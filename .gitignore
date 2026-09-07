@@ -1,0 +1,13 @@
+# Build output
+/dist/
+
+# Local configuration and state, which contain credentials and site data
+/config.yaml
+/config.local.yaml
+/state.json
+*.local.yaml
+mqtt-password
+
+# Editor and OS noise
+*.swp
+.DS_Store

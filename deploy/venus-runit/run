@@ -1,0 +1,28 @@
+#!/bin/sh
+# runit/daemontools run script for mimirheim-victron-executor.
+#
+# Installed as /data/mimirheim-victron-executor/service/run and started by the
+# Venus OS service supervisor through the /service symlink. Standard error is
+# folded into standard output so that everything ends up in the log service.
+
+exec 2>&1
+
+ROOT=/data/mimirheim-victron-executor
+BIN="$ROOT/mimirheim-victron-executor"
+CONFIG="$ROOT/config.yaml"
+
+if [ ! -x "$BIN" ]; then
+	echo "mimirheim-victron-executor: $BIN is missing or not executable"
+	# Sleep so the supervisor does not spin at full speed on a broken install.
+	sleep 30
+	exit 1
+fi
+
+if [ ! -f "$CONFIG" ]; then
+	echo "mimirheim-victron-executor: $CONFIG is missing"
+	sleep 30
+	exit 1
+fi
+
+echo "mimirheim-victron-executor: starting with $CONFIG"
+exec "$BIN" run --config "$CONFIG"

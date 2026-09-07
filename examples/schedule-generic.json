@@ -1,0 +1,128 @@
+{
+  "solve_time_utc": "2026-09-07T10:00:00Z",
+  "solve_status": "optimal",
+  "horizon_start_utc": "2026-09-07T10:00:00Z",
+  "step_seconds": 900,
+  "steps": [
+    {
+      "start_utc": "2026-09-07T10:00:00Z",
+      "duration_seconds": 900,
+      "battery_kw": -2.5,
+      "grid_import_kw": 2.5,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.12,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T10:15:00Z",
+      "duration_seconds": 900,
+      "battery_kw": -2.5,
+      "grid_import_kw": 2.5,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.12,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T10:30:00Z",
+      "duration_seconds": 900,
+      "battery_kw": -2.5,
+      "grid_import_kw": 2.5,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.12,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T10:45:00Z",
+      "duration_seconds": 900,
+      "battery_kw": -2.5,
+      "grid_import_kw": 2.5,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.12,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T11:00:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 0.0,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.18,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T11:15:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 0.0,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.18,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T11:30:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 0.0,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.18,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T11:45:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 0.0,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.18,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T12:00:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 1.5,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.34,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T12:15:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 1.5,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.34,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T12:30:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 1.5,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.34,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    },
+    {
+      "start_utc": "2026-09-07T12:45:00Z",
+      "duration_seconds": 900,
+      "battery_kw": 1.5,
+      "grid_import_kw": 0.0,
+      "grid_export_kw": 0.0,
+      "price_import_eur_per_kwh": 0.34,
+      "price_export_eur_per_kwh": 0.02,
+      "confidence": 1.0
+    }
+  ]
+}

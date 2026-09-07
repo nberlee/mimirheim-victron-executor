@@ -1,0 +1,196 @@
+# mimirheim-victron-executor - example configuration
+#
+# Install this as /data/mimirheim-victron-executor/config.yaml and edit it.
+# Every value shown here is also the built-in default unless noted otherwise,
+# so anything you do not care about can be deleted.
+#
+# The defaults are the safe ones: dry run on, no battery export, Dynamic ESS
+# switched off when no trustworthy schedule is available, HTTP on localhost.
+
+mqtt:
+  # The Mimirheim broker. It runs wherever the optimiser runs, which is not
+  # the GX device, so this is always a remote host.
+  broker: "tcp://mqtt.example.lan:1883"
+  client_id: "mimirheim-victron-executor"
+  username: "mimir"
+  # Either password or password_file, not both. Prefer password_file and keep
+  # the file readable by root only:
+  #
+  #   printf '%s' 'the-password' > /data/mimirheim-victron-executor/mqtt-password
+  #   chmod 600 /data/mimirheim-victron-executor/mqtt-password
+  #   # then set:
+  #   password_file: "/data/mimirheim-victron-executor/mqtt-password"
+  #
+  # validate-config reads the file, so a missing one is caught before the
+  # service starts.
+  password: ""
+  password_file: ""
+
+  # Topics. These are Mimirheim's defaults for topic_prefix "mimir"; if the
+  # optimiser uses another prefix, change all of them.
+  schedule_topic: "mimir/strategy/schedule"
+  # Read only so that a failed solve reported by the optimiser shows up in
+  # the log. It never feeds the schedule.
+  status_topic: "mimir/status/last_solve"
+  # The price forecast. Mimirheim's schedule payload carries no prices, so
+  # this topic is what makes policy.full_charge.prefer_cheapest_window work.
+  prices_topic: "mimir/input/prices"
+
+  qos: 1
+  keep_alive: "30s"
+  connect_timeout: "10s"
+  # Used when the broker URL scheme is ssl://, tls://, mqtts:// or wss://.
+  tls:
+    ca_file: ""
+    cert_file: ""
+    key_file: ""
+    insecure_skip_verify: false
+
+mimirheim:
+  # The home battery as it appears in Mimirheim's "batteries:" section. Leave
+  # empty when there is exactly one device of type "battery"; the executor
+  # then finds it by itself and refuses to guess when there are several.
+  #
+  # Mimirheim must actually model the battery: without a battery device its
+  # schedule contains no battery power and there is nothing to execute.
+  battery_device: ""
+  # positive_discharge (Mimirheim's own convention: positive means the device
+  # produces power) or positive_charge.
+  #
+  # The schedule payload must carry its own timestamps (solve_time_utc and a
+  # per-step ts), which current Mimirheim releases publish. Nothing else in
+  # the MQTT stream can say how old a payload is, so there is nothing to
+  # configure here: a payload without them is refused. See docs/SAFETY.md.
+  sign_convention: "positive_discharge"
+
+victron:
+  # No D-Bus write happens while this is true. Run like this first.
+  dry_run: true
+  # Write /Settings/DynamicEss/Mode = 4 (local) after a successful write.
+  set_mode_when_valid: true
+  # 0 writes mode 0 (off) when no trustworthy schedule is available,
+  # -1 leaves the mode alone. VRM modes are never written.
+  fallback_mode: 0
+
+  # Usable battery capacity. Also written to
+  # /Settings/DynamicEss/BatteryCapacity and used for the SOC conversion.
+  battery_capacity_kwh: 32.0
+  # Round-trip system efficiency. A fraction (0.92) or a percentage (92) are
+  # both accepted; venus-dynamicess stores a percentage between 50 and 100.
+  system_efficiency: 0.92
+
+  # How many windows may be written. The remaining slots of the 48 that
+  # venus-dynamicess registers are always cleared, so lowering this cannot
+  # leave an old window active.
+  max_slots: 48
+  schedule_step_seconds: 900
+
+  dbus_settings_service: "com.victronenergy.settings"
+  actual_soc_service: "com.victronenergy.system"
+  actual_soc_path: "/Dc/Battery/Soc"
+
+  # Write battery.max_charge_kw and battery.max_discharge_kw to
+  # /Settings/DynamicEss/BatteryChargeLimit and BatteryDischargeLimit.
+  #
+  # Leave this on. venus-dynamicess caps the rate it computes for a window
+  # with those settings and treats only a null value as "no limit", while
+  # localsettings registers the default as -1. On a system where nothing ever
+  # set them, scheduled charging is silently capped at about 1 kW.
+  write_battery_limits: true
+
+  # Switch Dynamic ESS off when a write fails after it has already changed
+  # something. The schedule is then a mixture of the new plan, one
+  # deactivated window and the old plan, which is not a plan at all.
+  #
+  # It also governs what happens next: with this on, the same solve is not
+  # written again, because a write that took effect without being acknowledged
+  # would otherwise be retried every cycle and switch Dynamic ESS on and off
+  # each time. The executor waits for the optimiser to publish a new solve.
+  # Turning this off opts out of both: the mode is left enabled and the same
+  # plan is written again, which finishes the mixture sooner at the cost of
+  # that risk.
+  #
+  # This is its own authority, separate from policy.fallback_on_invalid: with
+  # it on, a mode-off that failed is retried on every following cycle even
+  # when the stale-plan fallback is set to leave the mode alone.
+  disable_on_partial_write: true
+
+  # Leave a VRM-controlled system (Dynamic ESS mode 1, 2 or 3) alone. Only
+  # turn this on once official VRM Dynamic ESS is disabled for this site.
+  # When it is on, a takeover switches Dynamic ESS off before rewriting the
+  # slots, so the cloud and this executor never own them at the same time.
+  take_over_vrm_mode: false
+  # Switch Dynamic ESS off for the duration of the write burst. Not needed:
+  # each window is deactivated before it changes. See docs/SAFETY.md.
+  quiesce_mode_during_write: false
+
+battery:
+  min_soc: 20.0
+  max_soc: 100.0
+  # Informational floor for household planning; the executor does not
+  # discharge below min_soc.
+  reserve_soc: 30.0
+  # Keep these at or below what the inverter and the grid connection allow.
+  max_charge_kw: 15.0
+  max_discharge_kw: 15.0
+  charge_efficiency: 0.95
+  discharge_efficiency: 0.95
+  # Slack on the power limits, to absorb solver rounding.
+  power_tolerance_kw: 0.2
+
+policy:
+  # A schedule older than this is not executed.
+  stale_after: "45m"
+  # A schedule must reach at least this far into the future.
+  min_schedule_horizon: "2h"
+  # How far the first step may lie in the future, and how much clock skew is
+  # tolerated.
+  schedule_time_tolerance: "20m"
+  accepted_solve_statuses: ["optimal", "feasible"]
+
+  allow_grid_charge: true
+  allow_battery_export: false
+  default_allow_grid_feed_in: false
+  # disable_dynamic_ess writes mode 0 once the last written schedule is
+  # stale; leave_mode does nothing.
+  fallback_on_invalid: "disable_dynamic_ess"
+
+  # Strategy for steps that leave the battery alone: targetsoc executes the
+  # plan (deficit and surplus go to the grid), selfconsume lets the battery
+  # follow the house and ignore the target.
+  idle_strategy: "targetsoc"
+  # Battery power below this is treated as optimiser noise.
+  idle_threshold_kw: 0.05
+  # Clamp a computed target SOC into the min/max window instead of rejecting
+  # the schedule.
+  clamp_soc: false
+  # Slack on the min/max SOC window, to absorb the difference between the
+  # optimiser's SOC estimate and the measured one.
+  soc_tolerance_pct: 2.0
+  # How often freshness is re-checked and the plan re-applied.
+  reevaluate_interval: "1m"
+
+  # Periodic full charge, needed when BatteryLife is disabled: nothing else
+  # in the stack ever takes the battery to 100% and the BMS loses its
+  # calibration.
+  full_charge:
+    enabled: true
+    interval: "336h" # 14 days
+    hold_duration: "2h"
+    success_soc: 98.0
+    target_soc: 100.0
+    allow_grid_charge: true
+    prefer_cheapest_window: true
+    max_delay_after_due: "24h"
+
+state:
+  path: "/data/mimirheim-victron-executor/state.json"
+
+http:
+  enabled: true
+  listen: "127.0.0.1:8097"
+  allow_non_loopback: false
+
+logging:
+  level: "info"
+  format: "text"

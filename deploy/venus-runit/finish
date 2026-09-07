@@ -1,0 +1,17 @@
+#!/bin/sh
+# runit finish script for mimirheim-victron-executor.
+#
+# The executor exits when it cannot run at all: a configuration it cannot
+# load, a state file it cannot read, a port it cannot bind. Without a pause
+# here the supervisor would restart it about a second later, and a condition
+# that persists would become a tight restart loop.
+#
+# $1 is the exit status, or -1 when the service was ended by a signal. A
+# signal means an operator stopped or restarted it, which must not be delayed.
+
+case "$1" in
+0 | -1) exit 0 ;;
+esac
+
+echo "mimirheim-victron-executor: exited with status $1; pausing before restart"
+sleep 15
