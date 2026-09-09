@@ -14,7 +14,7 @@ func TestOpenMissingFile(t *testing.T) {
 		t.Fatalf("a missing state file is a fresh installation, not an error: %v", err)
 	}
 	st := store.Get()
-	if st.LastFullChargeSuccess != nil || st.OverrideDisabled {
+	if st.LastSuccessfulWrite != nil || st.OverrideDisabled {
 		t.Errorf("a fresh state must be empty: %+v", st)
 	}
 }
@@ -29,7 +29,7 @@ func TestUpdatePersistsAtomically(t *testing.T) {
 
 	now := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
 	if _, err := store.Update(func(s *State) {
-		s.LastFullChargeSuccess = &now
+		s.LastSuccessfulWrite = &now
 		s.OverrideDisabled = true
 		s.LastError = "something went wrong"
 	}); err != nil {
@@ -41,8 +41,8 @@ func TestUpdatePersistsAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := reopened.Get()
-	if st.LastFullChargeSuccess == nil || !st.LastFullChargeSuccess.Equal(now) {
-		t.Errorf("last full charge = %v, want %s", st.LastFullChargeSuccess, now)
+	if st.LastSuccessfulWrite == nil || !st.LastSuccessfulWrite.Equal(now) {
+		t.Errorf("last successful write = %v, want %s", st.LastSuccessfulWrite, now)
 	}
 	if !st.OverrideDisabled {
 		t.Error("the override must survive a restart")

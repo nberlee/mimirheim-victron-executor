@@ -25,8 +25,6 @@ func (s *Service) serveHTTP(ctx context.Context) (func(), error) {
 	mux.HandleFunc("/last-plan", s.handleLastPlan)
 	mux.HandleFunc("/override/disable", s.handleOverride(true))
 	mux.HandleFunc("/override/enable", s.handleOverride(false))
-	mux.HandleFunc("/full-charge/force", s.handleFullChargeForce)
-	mux.HandleFunc("/full-charge/mark-success", s.handleFullChargeMarkSuccess)
 
 	ln, err := net.Listen("tcp", s.cfg.HTTP.Listen)
 	if err != nil {
@@ -120,7 +118,6 @@ func (s *Service) handleState(w http.ResponseWriter, r *http.Request) {
 			"max_slots":            s.cfg.Victron.MaxSlots,
 			"allow_grid_charge":    s.cfg.Policy.AllowGridCharge,
 			"allow_battery_export": s.cfg.Policy.AllowBatteryExport,
-			"full_charge_enabled":  s.cfg.Policy.FullCharge.Enabled,
 			"schedule_topic":       s.cfg.MQTT.ScheduleTopic,
 		},
 	})
@@ -166,48 +163,4 @@ func (s *Service) handleOverride(disable bool) http.HandlerFunc {
 		s.Trigger()
 		writeJSON(w, http.StatusOK, map[string]any{"override_disabled": next.OverrideDisabled})
 	}
-}
-
-func (s *Service) handleFullChargeForce(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-	// Wait for an evaluation that is already running, so the request cannot
-	// be lost against a state snapshot that was taken before it arrived.
-	s.applyMu.Lock()
-	next, err := s.store.Update(func(x *state.State) { x.FullChargeForced = true })
-	s.applyMu.Unlock()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	s.log.Warn("full charge forced over HTTP")
-	s.Trigger()
-	writeJSON(w, http.StatusOK, map[string]any{"full_charge_forced": next.FullChargeForced})
-}
-
-// handleFullChargeMarkSuccess records a full charge that happened outside the
-// executor, for example one done by hand or by VRM.
-func (s *Service) handleFullChargeMarkSuccess(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-	now := s.now()
-	s.applyMu.Lock()
-	next, err := s.store.Update(func(x *state.State) {
-		t := now
-		x.LastFullChargeSuccess = &t
-		x.FullChargeInProgressSince = nil
-		x.FullChargeSocReached = nil
-		x.FullChargeLastAbandoned = nil
-		x.FullChargeForced = false
-	})
-	s.applyMu.Unlock()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	s.log.Warn("full charge marked as successful over HTTP", "at", now.Format(time.RFC3339))
-	s.Trigger()
-	writeJSON(w, http.StatusOK, map[string]any{"last_full_charge_success_utc": next.LastFullChargeSuccess})
 }

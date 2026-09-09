@@ -36,9 +36,6 @@ type Status struct {
 	FinalTargetSoc float64   `json:"final_target_soc,omitempty"`
 	FirstSlotStart time.Time `json:"first_slot_start,omitempty"`
 	LastSlotEnd    time.Time `json:"last_slot_end,omitempty"`
-
-	FullChargeInjected bool   `json:"full_charge_injected"`
-	FullChargeReason   string `json:"full_charge_reason,omitempty"`
 }
 
 // Snapshot returns the current status, including the live MQTT state.

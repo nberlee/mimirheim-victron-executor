@@ -312,31 +312,6 @@ func (s *Service) evaluate(parent context.Context) {
 		return
 	}
 
-	actualSoc, actualKnown := 0.0, false
-	if socSource == socSourceDBus {
-		actualSoc, actualKnown = startSoc, true
-	} else if v, ok, err := s.victron.ReadActualSoc(ctx); err == nil && ok {
-		actualSoc, actualKnown = v, true
-	}
-
-	decision := policy.DecideFullCharge(s.cfg, st, sch, now, actualSoc, actualKnown)
-	// Closing out a full charge does not depend on the write: reaching the
-	// success threshold is an observation about the battery, and a hold that
-	// is over is over even if this cycle's schedule turns out to be
-	// unusable.
-	st, settled := s.settleFullCharge(now, st, decision, actualSoc, actualKnown)
-	if !settled {
-		// The full-charge state could not be recorded, so the deadline this
-		// cycle would write is the projected one rather than the measured
-		// one, and it can be later. Writing it and then crashing would leave
-		// the battery held past the time it was meant to be. The hold that is
-		// already on the GX keeps running until the fail-safe judges it.
-		s.handleUnusable(ctx, now, policy.Reject(policy.ReasonWriteFailed,
-			"refusing to write a full-charge window whose progress could not be recorded first"))
-		return
-	}
-	window := fullChargeWindow(st, decision)
-
 	plan, err := scheduler.Build(sch, scheduler.Options{
 		Now:                   now,
 		StartSoc:              startSoc,
@@ -346,7 +321,6 @@ func (s *Service) evaluate(parent context.Context) {
 		Policy:                s.cfg.Policy,
 		MaxSlots:              s.cfg.Victron.MaxSlots,
 		MergePowerToleranceKW: s.cfg.Battery.PowerToleranceKW / 2,
-		FullCharge:            window,
 	})
 	if err != nil {
 		s.handleUnusable(ctx, now, policy.Reject(policy.ReasonConversion, "%s", err))
@@ -392,10 +366,6 @@ func (s *Service) evaluate(parent context.Context) {
 				solve := sch.SolveTime.UTC()
 				x.PartiallyWrittenSolve = &solve
 			}
-			if plan.FullChargeInjected && !plan.FullChargeHoldEnds.IsZero() {
-				ends := plan.FullChargeHoldEnds
-				x.FullChargeHoldEnds = &ends
-			}
 		})
 		if err != nil {
 			s.handleUnusable(ctx, now, policy.Reject(policy.ReasonWriteFailed,
@@ -423,31 +393,10 @@ func (s *Service) evaluate(parent context.Context) {
 		return
 	}
 
-	// The full-charge attempt bookkeeping only advances when the window is
-	// really being executed: a dry run writes nothing, and a live write with
-	// set_mode_when_valid off leaves Dynamic ESS disabled. In both cases no
-	// charging happens, and an attempt recorded now would age, be abandoned,
-	// and then throttle the first real one.
-	executing := !res.DryRun && res.ModeAfter == victron.ModeLocal
-	fullChargeRecorded := true
-	if executing {
-		// A window that packing truncated away never reached the GX, so it
-		// must not be recorded as an attempt that started.
-		windowWritten := decision.Window == nil || plan.FullChargeInjected
-		if !windowWritten {
-			s.log.Warn("the full-charge window did not fit in the schedule slots and was not written",
-				"reason", decision.Reason)
-		}
-		st, fullChargeRecorded = s.commitFullChargeAttempt(now, st, decision, actualSoc, actualKnown, windowWritten)
-	} else if decision.Window != nil || decision.Abandon {
-		s.log.Info("the full-charge state was left untouched: the window is not being executed",
-			"dry_run", res.DryRun, "dynamic_ess_mode", int(res.ModeAfter), "would_do", decision.Reason)
-	}
-
 	// Only a live apply says anything about what the GX is executing. A dry
 	// run must not leave a timestamp behind that would later suppress the
 	// fallback in live mode.
-	stateSaved := fullChargeRecorded
+	stateSaved := true
 	if !res.DryRun {
 		if _, err := s.store.Update(func(x *state.State) {
 			solve := sch.SolveTime
@@ -455,23 +404,8 @@ func (s *Service) evaluate(parent context.Context) {
 			written := now
 			x.LastSuccessfulWrite = &written
 			x.LastError = ""
-			// The markers are dropped only when the whole cycle is accounted
-			// for. If the full-charge attempt could not be recorded, this
-			// write is about to be undone, and clearing them here would leave
-			// a crash during that undo with nothing to recover from.
-			if fullChargeRecorded {
-				x.WriteInFlight = nil
-				x.PartiallyWrittenSolve = nil
-			}
-			// Correct the marker written ahead of the apply. Only a plan that
-			// is actually being executed counts: with the mode still off,
-			// nothing holds anything, and a stale marker would make a later
-			// cycle switch off a Dynamic ESS that was never on.
-			x.FullChargeHoldEnds = nil
-			if executing && plan.FullChargeInjected && !plan.FullChargeHoldEnds.IsZero() {
-				ends := plan.FullChargeHoldEnds
-				x.FullChargeHoldEnds = &ends
-			}
+			x.WriteInFlight = nil
+			x.PartiallyWrittenSolve = nil
 		}); err != nil {
 			s.log.Error("persisting state failed", "error", err)
 			stateSaved = false
@@ -524,8 +458,6 @@ func (s *Service) evaluate(parent context.Context) {
 		x.FinalTargetSoc = plan.FinalTargetSoc
 		x.FirstSlotStart = plan.FirstSlotStart
 		x.LastSlotEnd = plan.LastSlotEnd
-		x.FullChargeInjected = plan.FullChargeInjected
-		x.FullChargeReason = decision.Reason
 		x.Verified = res.Verified
 	})
 
@@ -547,8 +479,6 @@ func (s *Service) evaluate(parent context.Context) {
 		"start_soc", fmt.Sprintf("%.2f", plan.StartSoc),
 		"start_soc_source", plan.StartSocSource,
 		"final_target_soc", fmt.Sprintf("%.2f", plan.FinalTargetSoc),
-		"full_charge_injected", plan.FullChargeInjected,
-		"full_charge", decision.Reason,
 		"mode_set_local", res.ModeWritten || res.ModeAfter == 4,
 		"mode_written", res.ModeWritten,
 		"took_effect_immediately", res.TookEffectImmediately,
@@ -616,34 +546,6 @@ func (s *Service) executingPlanAge(now time.Time, st state.State) (age string, e
 // status endpoint.
 func (s *Service) staleFallback(ctx context.Context, now time.Time, st state.State) (string, bool) {
 	planAge, expired := s.executingPlanAge(now, st)
-
-	// A plan whose full-charge hold is over is not trustworthy however fresh
-	// it is: it keeps the battery at the target for no reason, and possibly
-	// keeps charging from the grid to do so. Clearing the attempt only stops
-	// the executor from injecting a new window; the one already written on
-	// the GX still has to be replaced, and if it cannot be, switched off.
-	// The deadline the GX was told about can be later than the real one: it
-	// was written before the battery actually reached the threshold, from a
-	// projection that could only estimate when that would happen. Once the
-	// measured instant is known it governs, whether or not the corrective
-	// write ever reached the GX.
-	holdEnds := st.FullChargeHoldEnds
-	// Not conditional on the policy still being enabled: switching future
-	// full charges off does not undo the deadline of one already executing.
-	if st.FullChargeSocReached != nil {
-		measured := st.FullChargeSocReached.UTC().Add(s.cfg.Policy.FullCharge.HoldDuration.D())
-		if holdEnds == nil || measured.Before(holdEnds.UTC()) {
-			holdEnds = &measured
-		}
-	}
-	holdOver := holdEnds != nil && !now.Before(holdEnds.UTC())
-	if holdOver && !expired {
-		s.log.Warn("the plan on the GX holds the full-charge target although its hold is over, and it could not be replaced",
-			"hold_ended", holdEnds.UTC().Format(time.RFC3339))
-		expired = true
-		planAge += " (full-charge hold over)"
-	}
-
 	if !expired {
 		return fmt.Sprintf("waiting for a fresh schedule; the plan on the GX was solved %s ago and keeps running", planAge), false
 	}
@@ -698,8 +600,8 @@ func (s *Service) disableDynamicEss(ctx context.Context, opts victron.DisableOpt
 		// nothing this executor wrote is executing, nothing is held, and any
 		// write that was never accounted for has been undone.
 		st := s.store.Get()
-		if s.victron.Live() && (st.FullChargeHoldEnds != nil || st.WriteInFlight != nil) {
-			if uerr := s.clearWrittenHold(); uerr != nil {
+		if s.victron.Live() && st.WriteInFlight != nil {
+			if uerr := s.forgetUnaccountedWrite(); uerr != nil {
 				s.log.Error("persisting state failed", "error", uerr)
 			}
 		}
@@ -710,13 +612,11 @@ func (s *Service) disableDynamicEss(ctx context.Context, opts victron.DisableOpt
 	return changed, err
 }
 
-// clearWrittenHold drops what the GX was executing. With Dynamic ESS off,
-// nothing is holding anything and there is no write left to account for.
-func (s *Service) clearWrittenHold() error {
-	_, err := s.store.Update(func(x *state.State) {
-		x.FullChargeHoldEnds = nil
-		x.WriteInFlight = nil
-	})
+// forgetUnaccountedWrite drops the record of a write whose outcome was never
+// established. With Dynamic ESS off, nothing this executor wrote is executing
+// and there is no write left to account for.
+func (s *Service) forgetUnaccountedWrite() error {
+	_, err := s.store.Update(func(x *state.State) { x.WriteInFlight = nil })
 	return err
 }
 
@@ -903,215 +803,6 @@ func (s *Service) recoverUnaccountedWrite(ctx context.Context, now time.Time) {
 // finished rather than left waiting.
 func (s *Service) writeCouldFlapTheMode() bool {
 	return s.victron.Live() && s.cfg.Victron.SetModeWhenValid && s.cfg.Victron.DisableOnPartialWrite
-}
-
-// fullChargeWindow returns the window to inject, keeping the start of an
-// attempt that is already running so the injected window does not slide
-// forward on every cycle.
-func fullChargeWindow(st state.State, d policy.FullChargeDecision) *scheduler.FullChargeWindow {
-	if d.Window == nil {
-		return nil
-	}
-	window := *d.Window
-	if st.FullChargeInProgressSince != nil {
-		window.Start = st.FullChargeInProgressSince.UTC()
-	}
-	// The deadline is derived here, from the state as it stands after this
-	// cycle's observation was settled. Deriving it in the policy would miss
-	// the cycle on which the threshold is first crossed, because the decision
-	// is taken before that observation is recorded, and the hold would then
-	// start from the end of a schedule step instead of from the moment the
-	// battery actually reached the target.
-	if st.FullChargeSocReached != nil {
-		window.HoldUntil = st.FullChargeSocReached.UTC().Add(window.HoldDuration)
-	}
-	return &window
-}
-
-// settleFullCharge closes out a full charge: it records a calibration the
-// battery reached, and it ends an attempt whose hold is over.
-//
-// It is an observation about the measured state of charge, so it does not
-// depend on the schedule being writable, and it is recorded in a dry run too:
-// the battery really was full.
-func (s *Service) settleFullCharge(now time.Time, st state.State, d policy.FullChargeDecision, actualSoc float64, socKnown bool) (state.State, bool) {
-	if !s.cfg.Policy.FullCharge.Enabled && st.FullChargeInProgressSince != nil {
-		// The policy was switched off while an attempt was running. The next
-		// plan will not contain the hold, so the attempt is over; leaving its
-		// timestamps behind would have them describe something that is no
-		// longer on the GX.
-		// The measured deadline goes into the record the fail-safe reads
-		// before the timestamps it is derived from are cleared, exactly as a
-		// normal completion does. The window already on the GX may hold until
-		// a later, projected deadline, and if the replacement never lands
-		// this is the only thing that still knows when it was really over.
-		measured := time.Time{}
-		if st.FullChargeSocReached != nil {
-			measured = st.FullChargeSocReached.UTC().Add(s.cfg.Policy.FullCharge.HoldDuration.D())
-		}
-		next, err := s.store.Update(func(x *state.State) {
-			x.FullChargeInProgressSince = nil
-			x.FullChargeSocReached = nil
-			// Only an existing deadline is shortened. A nil one means no
-			// window is recorded as written, and inventing a deadline for a
-			// window that is not there would have the fail-safe switch off a
-			// perfectly good schedule when it arrived.
-			if !measured.IsZero() && x.FullChargeHoldEnds != nil && measured.Before(x.FullChargeHoldEnds.UTC()) {
-				ends := measured
-				x.FullChargeHoldEnds = &ends
-			}
-		})
-		if err != nil {
-			s.log.Error("persisting state failed", "error", err)
-			return st, false
-		}
-		s.log.Warn("the full-charge policy was switched off while an attempt was running; the attempt is dropped")
-		return next, true
-	}
-	fc := s.cfg.Policy.FullCharge
-	if !fc.Enabled {
-		return st, true
-	}
-
-	// The hold is over. Clearing the attempt here, rather than after the
-	// write, keeps a schedule that happens to be unusable from leaving the
-	// attempt open until it is eventually abandoned and throttles the next
-	// one.
-	if d.Complete {
-		// The measured deadline is written into the record the fail-safe
-		// reads before the timestamps it was derived from are cleared. The
-		// plan on the GX still holds until a projected deadline that can be
-		// later, and if the replacement write never lands, this is the only
-		// thing left that knows when the hold was really over.
-		measured := time.Time{}
-		if st.FullChargeSocReached != nil {
-			measured = st.FullChargeSocReached.UTC().Add(fc.HoldDuration.D())
-		}
-		next, err := s.store.Update(func(x *state.State) {
-			x.FullChargeInProgressSince = nil
-			x.FullChargeSocReached = nil
-			// Only an existing deadline is shortened. A nil one means no
-			// window is recorded as written, and inventing a deadline for a
-			// window that is not there would have the fail-safe switch off a
-			// perfectly good schedule when it arrived.
-			if !measured.IsZero() && x.FullChargeHoldEnds != nil && measured.Before(x.FullChargeHoldEnds.UTC()) {
-				ends := measured
-				x.FullChargeHoldEnds = &ends
-			}
-		})
-		if err != nil {
-			s.log.Error("persisting state failed", "error", err)
-			return st, false
-		}
-		s.log.Info("full charge complete", "reason", d.Reason)
-		return next, true
-	}
-
-	if !d.Due || !socKnown || actualSoc < fc.SuccessSoc {
-		return st, true
-	}
-
-	running := d.Window != nil
-	if running && st.FullChargeSocReached != nil {
-		// Already recorded for this attempt; the hold is running.
-		return st, true
-	}
-
-	next, err := s.store.Update(func(x *state.State) {
-		t := now
-		x.LastFullChargeSuccess = &t
-		x.FullChargeLastAbandoned = nil
-		x.FullChargeForced = false
-		if running {
-			// Keep the attempt so the hold can finish, and remember when the
-			// threshold was crossed.
-			x.FullChargeSocReached = &t
-			return
-		}
-		x.FullChargeInProgressSince = nil
-		x.FullChargeSocReached = nil
-	})
-	if err != nil {
-		s.log.Error("persisting state failed", "error", err)
-		return st, false
-	}
-	if running {
-		s.log.Info("full charge reached the success threshold",
-			"actual_soc", actualSoc, "success_soc", fc.SuccessSoc, "hold", fc.HoldDuration.String())
-	} else {
-		s.log.Info("full charge satisfied without action",
-			"actual_soc", actualSoc, "success_soc", fc.SuccessSoc, "reason", d.Reason)
-	}
-	return next, true
-}
-
-// commitFullChargeAttempt advances the part of the state machine that is about
-// an attempt this executor is running: when it started, when it reached the
-// threshold, when the hold is over and when it was given up. It runs only
-// after a schedule has actually been written to the GX, so that a dry run or
-// a failed write cannot record an attempt that never happened.
-func (s *Service) commitFullChargeAttempt(now time.Time, st state.State, d policy.FullChargeDecision, actualSoc float64, socKnown bool, windowWritten bool) (state.State, bool) {
-	fc := s.cfg.Policy.FullCharge
-	if !fc.Enabled {
-		return st, true
-	}
-
-	// A failure here is not cosmetic. If the GX is executing a full-charge
-	// window that was never recorded as running, the next cycle sees a
-	// battery at the target with no attempt in progress, treats it as already
-	// full, and writes a plan without the window - so the hold is never
-	// served. The caller therefore learns about it and treats the cycle as
-	// one whose result could not be recorded.
-	// Only one of the records below is worth undoing a good write for: the
-	// one that says an attempt is running. Losing the abandonment throttle
-	// costs a retry next cycle, and switching Dynamic ESS off over it would
-	// interrupt energy control that is working.
-	attemptRecorded := true
-	update := func(fn func(*state.State)) bool {
-		next, err := s.store.Update(fn)
-		if err != nil {
-			s.log.Error("persisting state failed", "error", err)
-			return false
-		}
-		st = next
-		return true
-	}
-
-	if d.Window == nil {
-		if d.Abandon || st.FullChargeInProgressSince != nil {
-			// The policy gave up on the attempt. Recording when that happened
-			// is what keeps the next cycle from starting another one
-			// immediately. A completed hold has already been cleared by
-			// settleFullCharge.
-			if d.Abandon {
-				s.log.Warn("giving up on the full charge", "reason", d.Reason)
-			}
-			update(func(x *state.State) {
-				x.FullChargeInProgressSince = nil
-				x.FullChargeSocReached = nil
-				if d.Abandon {
-					t := now
-					x.FullChargeLastAbandoned = &t
-				}
-			})
-			// Not gated on: this only throttles the next attempt.
-		}
-		return st, attemptRecorded
-	}
-
-	// Remember when the attempt started so the injected window stays put.
-	if st.FullChargeInProgressSince == nil && windowWritten {
-		start := d.Window.Start
-		attemptRecorded = update(func(x *state.State) { x.FullChargeInProgressSince = &start })
-		s.log.Info("full charge starting", "start", start.Format(time.RFC3339),
-			"target_soc", fc.TargetSoc, "hold", fc.HoldDuration.String(), "reason", d.Reason)
-	}
-
-	// Crossing the success threshold is recorded by recordFullChargeSuccess,
-	// because it is an observation about the battery rather than part of the
-	// attempt. What is left here is the hold and the give-up.
-
-	return st, attemptRecorded
 }
 
 // batteryLimit returns the limit to write to venus-dynamicess, or 0 to leave

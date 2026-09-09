@@ -74,6 +74,20 @@ type rawStep struct {
 	Devices         map[string]rawDevice `json:"devices"`
 }
 
+// rawBatteryCare is the per-battery full-charge status Mimirheim publishes
+// alongside the schedule, for batteries that configure its soc_ratchet policy.
+//
+// Only the three fields that say which steps were constrained are read. They
+// are what tells this executor that a run of steps is a deliberate hold rather
+// than a stretch where nothing much happens, which it cannot infer from the
+// power alone: the optimiser constrains the hold as "at or above the target",
+// so the state of charge may still creep up inside it.
+type rawBatteryCare struct {
+	EnforcedTargetKWh *float64 `json:"enforced_target_kwh"`
+	EnforcedStep      *int     `json:"enforced_step"`
+	EnforcedHoldSteps *int     `json:"enforced_hold_steps"`
+}
+
 type rawSchedule struct {
 	SolveTimeUTC       string    `json:"solve_time_utc"`
 	TriggeredAtUTC     string    `json:"triggered_at_utc"`
@@ -84,6 +98,8 @@ type rawSchedule struct {
 	DispatchSuppressed bool      `json:"dispatch_suppressed"`
 	Steps              []rawStep `json:"steps"`
 	Schedule           []rawStep `json:"schedule"`
+
+	BatteryCare map[string]rawBatteryCare `json:"battery_care"`
 }
 
 // Parse turns an MQTT payload into a canonical Schedule.
@@ -151,16 +167,109 @@ func Parse(payload []byte, opts ParseOptions) (Schedule, error) {
 	}
 	sch.BatteryDevice = battery
 
+	careFirst, careLast, careTarget := careHold(raw, battery, len(steps))
+	// Which key the care marks are matched on is decided once, for the whole
+	// payload, and a payload that does not answer the question consistently
+	// gets no marks at all.
+	horizonSteps, keyed := horizonIndices(steps)
+	if !keyed {
+		careTarget = nil
+	}
+
 	sch.Steps = make([]Step, 0, len(steps))
 	for i, rs := range steps {
 		st, err := convertStep(i, rs, origin, stepDur, battery, opts.Sign)
 		if err != nil {
 			return Schedule{}, fmt.Errorf("step %d: %w", i, err)
 		}
+		if careTarget != nil && horizonSteps[i] >= careFirst && horizonSteps[i] <= careLast {
+			kwh := *careTarget
+			st.CareTargetKWh = &kwh
+		}
 		sch.Steps = append(sch.Steps, st)
 	}
 	sort.SliceStable(sch.Steps, func(a, b int) bool { return sch.Steps[a].Start.Before(sch.Steps[b].Start) })
 	return sch, nil
+}
+
+// horizonIndices returns the horizon step to match each entry on, and whether
+// the payload answered that question at all.
+//
+// Upstream documents enforced_step as a horizon step rather than an offset into
+// the array, and these steps are sorted by start time before they are used, so
+// the name is the right key whenever it is there.
+//
+// There are only two payloads that can be read: one that names every step, read
+// by name, and one that names none, where the position in the array is all
+// there is and is the natural reading of it. A payload that names only some is
+// ambiguous and returns false. Position is not a safe fallback there, because
+// the same payload that omitted a name may also have reordered the array, and
+// then the position of the unnamed entries means nothing; marking by it would
+// put the constraint on a step the optimiser never held while leaving the one
+// it did hold bare. Refusing to mark loses the hold's own window and falls back
+// to the flatness rule, which is what the executor did before it read this
+// field at all - worse than knowing, but honest, and it fails towards a plan
+// that is merely less precise rather than one that is wrong.
+func horizonIndices(steps []rawStep) ([]int, bool) {
+	out := make([]int, len(steps))
+	named := make([]int, len(steps))
+	names := 0
+	for i, rs := range steps {
+		out[i] = i
+		n, _, kind, err := decodeT(rs.T)
+		if err != nil || kind != tIndex {
+			continue
+		}
+		named[i] = n
+		names++
+	}
+	switch names {
+	case len(steps):
+		copy(out, named)
+		return out, true
+	case 0:
+		return out, true
+	default:
+		return out, false
+	}
+}
+
+// careHold returns the range of step indices the battery-care policy held the
+// state of charge over, and the target it held it at.
+//
+// enforced_step is the step the target was pinned to and enforced_hold_steps
+// how many whole intervals followed it, so the last constrained boundary is
+// their sum. Upstream notes that it is one less when the battery was already
+// at the target as the horizon began; the range is deliberately not narrowed
+// for that, because including one step too many costs at most one extra
+// window while excluding one could hand a held step back to the merge.
+//
+// A nil target means nothing was imposed: the policy is off, not due, or its
+// probe could not settle a trajectory.
+func careHold(raw rawSchedule, battery string, steps int) (first, last int, target *float64) {
+	if battery == "" || len(raw.BatteryCare) == 0 {
+		return 0, -1, nil
+	}
+	care, ok := raw.BatteryCare[battery]
+	if !ok || care.EnforcedTargetKWh == nil || care.EnforcedStep == nil {
+		return 0, -1, nil
+	}
+	if *care.EnforcedTargetKWh <= 0 || math.IsNaN(*care.EnforcedTargetKWh) ||
+		math.IsInf(*care.EnforcedTargetKWh, 0) {
+		return 0, -1, nil
+	}
+	first = *care.EnforcedStep
+	if first < 0 || first >= steps {
+		return 0, -1, nil
+	}
+	last = first
+	if care.EnforcedHoldSteps != nil && *care.EnforcedHoldSteps > 0 {
+		last = first + *care.EnforcedHoldSteps
+	}
+	if last >= steps {
+		last = steps - 1
+	}
+	return first, last, care.EnforcedTargetKWh
 }
 
 // convertStep turns one raw step into a canonical Step.

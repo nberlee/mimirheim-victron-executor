@@ -29,7 +29,6 @@ func (s *Service) buildSchedule(now time.Time) (mimirheim.Schedule, error) {
 	s.mu.Lock()
 	scheduleMsg, haveSchedule := s.messages[s.cfg.MQTT.ScheduleTopic]
 	statusMsg, haveStatus := s.messages[s.cfg.MQTT.StatusTopic]
-	pricesMsg, havePrices := s.messages[s.cfg.MQTT.PricesTopic]
 	s.mu.Unlock()
 
 	if !haveSchedule {
@@ -62,15 +61,6 @@ func (s *Service) buildSchedule(now time.Time) (mimirheim.Schedule, error) {
 			return sch, policy.Reject(policy.ReasonNoAnchor, "%s", detail)
 		}
 		return sch, policy.Reject(policy.ReasonUnparsable, "%s", err)
-	}
-
-	if havePrices && !sch.HasPrices() {
-		points, err := mimirheim.ParsePrices(pricesMsg.Payload)
-		if err != nil {
-			s.log.Warn("ignoring the price topic", "topic", s.cfg.MQTT.PricesTopic, "error", err)
-		} else if n := sch.AttachPrices(points); n > 0 {
-			s.log.Debug("attached prices to the schedule", "steps", n, "points", len(points))
-		}
 	}
 
 	return sch, nil

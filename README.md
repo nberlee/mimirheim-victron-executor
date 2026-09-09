@@ -2,13 +2,13 @@
 
 A small, boring executor that runs on a Victron GX device (Cerbo GX, Ekrano GX) and turns [Mimirheim](https://github.com/jsimonetti/mimirheim) schedules from MQTT into local Victron Dynamic ESS schedule settings.
 
-Mimirheim is the strategist: it solves the household optimisation problem somewhere else and publishes a retained schedule on MQTT. This executor is the actuator: it validates that schedule, applies household and battery-care policy, converts the battery power plan into Victron target-SOC windows, writes `/Settings/DynamicEss/Schedule/*`, and only then sets `/Settings/DynamicEss/Mode = 4` (local mode). Everything after that is stock Victron.
+Mimirheim is the strategist: it solves the household optimisation problem somewhere else and publishes a retained schedule on MQTT. This executor is the actuator: it validates that schedule, applies household policy, converts the battery power plan into Victron target-SOC windows, writes `/Settings/DynamicEss/Schedule/*`, and only then sets `/Settings/DynamicEss/Mode = 4` (local mode). Everything after that is stock Victron.
 
 ```
 Mimirheim optimiser (elsewhere)
         -> retained MQTT schedule
         -> this executor on the GX
-             validate  -> household/battery policy -> kW to target-SOC windows
+             validate  -> household policy -> kW to target-SOC windows
         -> /Settings/DynamicEss/Schedule/*  and  /Settings/DynamicEss/Mode = 4
         -> the stock Victron Dynamic ESS controller executes the schedule
 ```
@@ -22,6 +22,8 @@ Which process that controller is depends on the firmware: the Python `venus-dyna
 It does not use VRM Dynamic ESS. Official VRM Dynamic ESS must not run for the same site at the same time: in mode 1, 2 or 3 the cloud rewrites the same 48 schedule slots on its own cycle, and two schedulers fighting over the same slots is worse than either one alone. The executor refuses to touch anything while it finds a VRM mode active, unless `victron.take_over_vrm_mode` is set explicitly.
 
 It never writes Dynamic ESS mode 1, 2 or 3. The only modes it writes are 4 (local) and 0 (off). That guard lives in the lowest layer of the code, not in the caller.
+
+It does not decide when the battery should be charged to 100%. The periodic climb to the top that keeps a lithium pack's cells balanced belongs in the optimiser, where the cost of getting there is weighed against prices; Mimirheim plans it inside the solve and publishes it as ordinary steps. Two mechanisms both trying to place that charge would fight, so this executor has exactly one job with it: write the plan faithfully, including the windows where the optimiser parks the battery at the top.
 
 ## Dynamic ESS modes
 
@@ -56,7 +58,7 @@ make native
 ./dist/mimirheim-victron-executor print-plan \
     --config deploy/example-config.yaml \
     --schedule-file examples/schedule-mimirheim.json \
-    --soc 45 --now 2026-09-07T11:50:00Z --skip-full-charge
+    --soc 45 --now 2026-09-07T11:50:00Z
 
 # 4. same, and log every D-Bus write that would have been made
 ./dist/mimirheim-victron-executor dry-run \
@@ -66,8 +68,6 @@ make native
 ```
 
 `--soc` is the starting state of charge. On a GX the executor reads the real one from `com.victronenergy.system /Dc/Battery/Soc`; off the device you have to supply it, because a SOC projection without a starting point is meaningless.
-
-`--skip-full-charge` previews the plain conversion. Without it, a fresh installation has no recorded calibration, so the periodic full-charge policy is due immediately and overrides the plan. That is intentional; see [docs/SAFETY.md](docs/SAFETY.md).
 
 To grab a real payload from the broker:
 
@@ -100,8 +100,6 @@ Check that Dynamic ESS is off before step 1 (`dbus -y com.victronenergy.settings
 | GET | `/last-plan` | the last computed plan, including every slot |
 | POST | `/override/disable` | manual override: write nothing at all |
 | POST | `/override/enable` | clear the override |
-| POST | `/full-charge/force` | request a full charge before it is due |
-| POST | `/full-charge/mark-success` | record a full charge that happened elsewhere |
 
 The override is persisted in the state file, so it also survives a restart.
 

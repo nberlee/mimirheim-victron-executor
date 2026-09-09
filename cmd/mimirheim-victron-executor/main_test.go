@@ -80,8 +80,7 @@ func TestPrintPlan(t *testing.T) {
 		"--config", exampleConfig(t),
 		"--schedule-file", "../../examples/schedule-mimirheim.json",
 		"--soc", "45",
-		"--now", "2026-09-07T11:50:00Z",
-		"--skip-full-charge")
+		"--now", "2026-09-07T11:50:00Z")
 	if code != 0 {
 		t.Fatalf("print-plan = %d: %s", code, errOut)
 	}
@@ -121,8 +120,7 @@ func TestDryRunMakesNoLiveWrites(t *testing.T) {
 		"--config", exampleConfig(t),
 		"--schedule-file", "../../examples/schedule-mimirheim.json",
 		"--soc", "45",
-		"--now", "2026-09-07T11:50:00Z",
-		"--skip-full-charge")
+		"--now", "2026-09-07T11:50:00Z")
 	if code != 0 {
 		t.Fatalf("dry-run = %d: %s", code, errOut)
 	}

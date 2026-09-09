@@ -71,7 +71,7 @@ func New(cfg config.Config, log *slog.Logger, handler func(Message)) (*Client, e
 		broker:         cfg.MQTT.Broker,
 		connectTimeout: cfg.MQTT.ConnectTimeout.D(),
 	}
-	for _, t := range []string{cfg.MQTT.ScheduleTopic, cfg.MQTT.StatusTopic, cfg.MQTT.PricesTopic} {
+	for _, t := range []string{cfg.MQTT.ScheduleTopic, cfg.MQTT.StatusTopic} {
 		if t != "" {
 			c.topics[t] = cfg.MQTT.QoS
 		}

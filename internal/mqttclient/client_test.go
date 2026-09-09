@@ -42,12 +42,11 @@ func TestStartReturnsWhenTheBrokerIsUnreachable(t *testing.T) {
 func TestTopicsAreSubscribedFromTheConfiguration(t *testing.T) {
 	cfg := config.Default()
 	cfg.MQTT.Broker = "tcp://127.0.0.1:1"
-	cfg.MQTT.PricesTopic = "mimir/input/prices"
 	c, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(Message) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(c.Topics()); got != 3 {
-		t.Errorf("subscribed to %d topics, want 3: %v", got, c.Topics())
+	if got := len(c.Topics()); got != 2 {
+		t.Errorf("subscribed to %d topics, want 2: %v", got, c.Topics())
 	}
 }

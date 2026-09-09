@@ -33,8 +33,6 @@ const (
 	IntentExport Intent = "export"
 	// IntentIdle leaves the battery where it is.
 	IntentIdle Intent = "idle"
-	// IntentFullCharge is a window injected by the full-charge policy.
-	IntentFullCharge Intent = "full_charge"
 )
 
 // ProjectedStep is one input step with its state of charge trajectory and its
@@ -56,32 +54,23 @@ type ProjectedStep struct {
 	AllowGridFeedIn bool                 `json:"allow_grid_feed_in"`
 	PriceImport     *float64             `json:"price_import,omitempty"`
 	Clamped         bool                 `json:"clamped,omitempty"`
+	// InCareHold marks a step the optimiser's battery-care policy constrained
+	// the state of charge on, and CareDwell the subset of those the battery
+	// enters already at or above the target: the dwell itself, as opposed to
+	// the step that climbs into it.
+	//
+	// Both are part of the window shape. InCareHold matters on its own for a
+	// hold of zero length - upstream calls it a touch - where the target must
+	// simply be reached by the end of one particular step. There is no dwell
+	// to separate then, and only the boundary of the constrained step keeps
+	// the controller from arriving at the target somewhere in the middle of a
+	// longer window instead of at the end of that one.
+	InCareHold bool `json:"in_care_hold,omitempty"`
+	CareDwell  bool `json:"care_dwell,omitempty"`
 }
 
 // End returns the exclusive end of the step.
 func (p ProjectedStep) End() time.Time { return p.Start.Add(p.Duration) }
-
-// FullChargeWindow is a full-charge window requested by the policy.
-type FullChargeWindow struct {
-	// Start is when charging towards the target should begin.
-	Start time.Time `json:"start"`
-	// HoldDuration is how long the battery must stay at the target once it
-	// is reached.
-	HoldDuration time.Duration `json:"hold_duration"`
-	// HoldUntil is the absolute end of the hold, once the threshold has
-	// actually been reached. It is what keeps the written hold from sliding
-	// forward: without it every re-evaluation would grant another full
-	// HoldDuration measured from the moment the projection re-reaches the
-	// target, and the battery would be held, possibly on grid power, well
-	// past the configured time.
-	HoldUntil time.Time `json:"hold_until"`
-	// TargetSoc is the SOC to reach, normally 100%.
-	TargetSoc float64 `json:"target_soc"`
-	// AllowGridCharge permits charging from the grid inside the window.
-	AllowGridCharge bool `json:"allow_grid_charge"`
-	// Reason documents why the window was placed here.
-	Reason string `json:"reason"`
-}
 
 // Options are the inputs of Build besides the schedule itself.
 type Options struct {
@@ -98,9 +87,6 @@ type Options struct {
 	// MergePowerToleranceKW is how far the battery power of two neighbouring
 	// steps may differ before they are kept as separate windows.
 	MergePowerToleranceKW float64
-	// FullCharge, when set, overrides the schedule from its start until the
-	// target has been held for the requested duration.
-	FullCharge *FullChargeWindow
 }
 
 // Plan is the complete result of a conversion: the trajectory, the slots to
@@ -125,13 +111,6 @@ type Plan struct {
 
 	FirstSlotStart time.Time `json:"first_slot_start"`
 	LastSlotEnd    time.Time `json:"last_slot_end"`
-
-	FullChargeInjected bool              `json:"full_charge_injected"`
-	FullCharge         *FullChargeWindow `json:"full_charge,omitempty"`
-	// FullChargeHoldEnds is the end of the last step that holds the target.
-	// The service persists it so that a plan which keeps the battery at the
-	// target can be recognised, and replaced, after the hold is over.
-	FullChargeHoldEnds time.Time `json:"full_charge_hold_ends,omitempty"`
 
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -164,7 +143,6 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 		StartSoc:       opt.StartSoc,
 		StartSocSource: opt.StartSocSource,
 		InputSteps:     len(sch.Steps),
-		FullCharge:     opt.FullCharge,
 	}
 
 	steps := futureSteps(sch.Steps, opt.Now)
@@ -180,22 +158,8 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 	plan.Warnings = append(plan.Warnings, warnings...)
 	plan.Steps = projected
 	plan.ProjectedSteps = len(projected)
-	slots, intents, truncated, packWarnings := pack(projected, maxSlots, opt.MergePowerToleranceKW)
+	slots, truncated, packWarnings := pack(projected, maxSlots, opt.MergePowerToleranceKW)
 	plan.Slots = slots
-
-	// Describe the windows that are actually going to be written, not the
-	// projection they came from: packing may have truncated the tail, and a
-	// full-charge window that never reaches the GX must not be recorded as
-	// one that did.
-	for i, in := range intents {
-		if in != IntentFullCharge {
-			continue
-		}
-		plan.FullChargeInjected = true
-		if end := slots[i].End(); end.After(plan.FullChargeHoldEnds) {
-			plan.FullChargeHoldEnds = end
-		}
-	}
 	plan.TruncatedSteps = truncated
 	plan.Warnings = append(plan.Warnings, packWarnings...)
 	if len(slots) == 0 {
@@ -228,48 +192,36 @@ func futureSteps(steps []mimirheim.Step, now time.Time) []mimirheim.Step {
 	return out
 }
 
-// project walks the horizon, integrating the battery power into a state of
-// charge trajectory and deciding the Victron window parameters per step.
-// splitAtHoldUntil divides the step that straddles the end of a full-charge
-// hold, so that the window written to the GX ends at that instant instead of
-// at the next schedule boundary. Holding is a decision about a moment, and the
-// optimiser's own steps know nothing about it; the remainder of the step keeps
-// the power the optimiser planned for it.
-func splitAtHoldUntil(steps []mimirheim.Step, holdUntil time.Time) []mimirheim.Step {
-	if holdUntil.IsZero() {
-		return steps
-	}
-	// Slots are written with whole-second durations, and rounding a split
-	// with a fractional second in it would push the written window up to half
-	// a second past the deadline. Truncating errs the other way.
-	holdUntil = holdUntil.Truncate(time.Second)
-	for i, s := range steps {
-		if !s.Start.Before(holdUntil) || !s.End().After(holdUntil) {
-			continue
-		}
-		head, tail := s, s
-		head.Duration = holdUntil.Sub(s.Start)
-		tail.Start = holdUntil
-		tail.Duration = s.End().Sub(holdUntil)
-		out := make([]mimirheim.Step, 0, len(steps)+1)
-		out = append(out, steps[:i]...)
-		out = append(out, head, tail)
-		out = append(out, steps[i+1:]...)
-		return out
-	}
-	return steps
+// reanchorLimit is how far the optimiser's state of charge may sit from this
+// executor's projection before the projection wins.
+//
+// It follows policy.soc_tolerance_pct, which is exactly the question of how
+// far the optimiser's estimate may be from the real battery before it stops
+// being usable - but it does not inherit that setting's ceiling. The
+// tolerance may be configured as high as 50%, which is a reasonable amount of
+// slack to accept a schedule with and an absurd amount to re-anchor a target
+// on: at 50 a stale prediction of 100% would be adopted over a measured 50%,
+// and a window that plans no battery power at all would charge the pack.
+// maxReanchorPct is the size of a disagreement that can still be accumulated
+// efficiency error rather than a different model of the battery.
+func reanchorLimit(opt Options) float64 {
+	return math.Min(opt.Policy.SocTolerancePct, maxReanchorPct)
 }
 
+// maxReanchorPct bounds reanchorLimit. See the comment there.
+const maxReanchorPct = 5.0
+
+// project walks the horizon, integrating the battery power into a state of
+// charge trajectory and deciding the Victron window parameters per step.
 func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, error) {
 	var warnings []string
-	if opt.FullCharge != nil {
-		steps = splitAtHoldUntil(steps, opt.FullCharge.HoldUntil)
-	}
 	out := make([]ProjectedStep, 0, len(steps))
 
 	soc := opt.StartSoc
-	holdUntil := time.Time{}
-	fcReached := false
+	// The largest disagreement between the optimiser's own state of charge
+	// and this executor's projection of it, reported once per plan rather
+	// than per step.
+	worstDrift, worstDriftAt := 0.0, time.Time{}
 
 	for _, s := range steps {
 		ps := ProjectedStep{
@@ -290,73 +242,58 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 			}
 		}
 
-		// A step whose end coincides with the start of the full-charge window
-		// does not overlap it: venus-dynamicess windows are start <= t < stop.
-		// A hold whose end is already known applies from the first step: the
-		// threshold was reached on an earlier cycle, so this projection must
-		// not restart the clock.
-		if opt.FullCharge != nil && !opt.FullCharge.HoldUntil.IsZero() && !fcReached {
-			fcReached = true
-			holdUntil = opt.FullCharge.HoldUntil
+		// Whether this step is the dwell of a battery-care hold or the climb
+		// into it is decided on the state of charge the battery enters with,
+		// which is the projection so far - the same number the controller
+		// will be ramping from.
+		if s.CareTargetKWh != nil {
+			ps.InCareHold = true
+			if opt.CapacityKWh > 0 {
+				ps.CareDwell = soc >= *s.CareTargetKWh/opt.CapacityKWh*100-socHoldEpsilon
+			}
 		}
-		inFullCharge := opt.FullCharge != nil && s.End().After(opt.FullCharge.Start) &&
-			(!fcReached || !holdUntil.IsZero() && s.Start.Before(holdUntil))
 
-		switch {
-		case inFullCharge:
-			ps.Intent = IntentFullCharge
-			target := opt.FullCharge.TargetSoc
-			if !fcReached {
-				// Charge at the configured maximum until the target is hit.
-				delta := socDelta(-opt.Battery.MaxChargeKW, effective, opt)
-				ps.SocEnd = math.Min(target, soc+delta)
-				ps.BatteryKW = -opt.Battery.MaxChargeKW
-				if ps.SocEnd >= target-1e-9 {
-					fcReached = true
-					holdUntil = opt.FullCharge.HoldUntil
-					if holdUntil.IsZero() {
-						holdUntil = s.End().Add(opt.FullCharge.HoldDuration)
-					}
+		ps.Intent = classify(s, opt)
+		if ps.Intent == IntentIdle {
+			// Below the deadband the power is optimiser noise, not a plan,
+			// so integrating it would make the target SOC of an idle window
+			// drift away from the state of charge it is meant to hold.
+			//
+			// Prefer the optimiser's own predicted SOC for the step when it
+			// published one and the two models still agree. An idle window is
+			// where the optimiser parks the battery deliberately - a planned
+			// hold at the top for cell balancing is exactly this shape - and
+			// the point of such a hold is the SOC it dwells at. Reusing the
+			// projection's running SOC instead would carry every accumulated
+			// efficiency error into the target, so a hold meant for 100%
+			// could be written as 97% and never balance the pack.
+			//
+			// The agreement matters because taking the optimiser's number
+			// re-anchors everything after it, and only one of the two numbers
+			// is measured. Past the limit the measured anchor wins and the
+			// disagreement is reported, because a stale or wrongly scaled
+			// prediction would otherwise become a target the battery is sent
+			// to chase.
+			ps.BatteryKW = 0
+			ps.SocEnd = soc
+			if predicted, ok := s.PredictedSocPercent(opt.CapacityKWh); ok {
+				drift := math.Abs(predicted - soc)
+				if drift > worstDrift {
+					worstDrift, worstDriftAt = drift, s.Start
 				}
-			} else if soc < target-1e-9 {
-				// The hold means "keep it at the target", so a battery that
-				// is below it charges back up. This is the normal case on the
-				// first step of a hold that a previous cycle started: the
-				// threshold was reached then, and the pack has drifted since.
-				delta := socDelta(-opt.Battery.MaxChargeKW, effective, opt)
-				ps.SocEnd = math.Min(target, soc+delta)
-				ps.BatteryKW = -opt.Battery.MaxChargeKW
-			} else {
-				ps.SocEnd = target
-				ps.BatteryKW = 0
+				if drift <= reanchorLimit(opt) {
+					ps.SocEnd = predicted
+				}
 			}
-		default:
-			ps.Intent = classify(s, opt)
-			if ps.Intent == IntentIdle {
-				// Below the deadband the power is optimiser noise, not a
-				// plan. Integrating it would make the target SOC of an idle
-				// window drift away from the state of charge it is meant to
-				// hold.
-				ps.BatteryKW = 0
-				ps.SocEnd = soc
-			} else {
-				ps.SocEnd = soc + socDelta(s.BatteryKW, effective, opt)
-			}
+		} else {
+			ps.SocEnd = soc + socDelta(s.BatteryKW, effective, opt)
 		}
 
 		// State of charge feasibility.
-		//
-		// Inside and after an injected full-charge window the optimiser's
-		// assumption about the state of charge no longer holds: it planned
-		// from a much lower SOC than the one battery care just created.
-		// Clamping there is required, because rejecting the schedule would
-		// mean the full charge could never complete.
-		clampAllowed := opt.Policy.ClampSoc ||
-			(opt.FullCharge != nil && s.End().After(opt.FullCharge.Start))
 		minSoc := opt.Battery.MinSoc - opt.Policy.SocTolerancePct
 		maxSoc := opt.Battery.MaxSoc + opt.Policy.SocTolerancePct
 		if ps.SocEnd < minSoc || ps.SocEnd > maxSoc {
-			if !clampAllowed {
+			if !opt.Policy.ClampSoc {
 				return nil, warnings, fmt.Errorf(
 					"step at %s would take the battery to %.2f%%, outside the allowed %.1f%%..%.1f%% (tolerance %.1f%%); set policy.clamp_soc to clamp instead",
 					s.Start.UTC().Format(time.RFC3339), ps.SocEnd, opt.Battery.MinSoc, opt.Battery.MaxSoc, opt.Policy.SocTolerancePct)
@@ -374,6 +311,11 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 
 		soc = ps.SocEnd
 		out = append(out, ps)
+	}
+	if limit := reanchorLimit(opt); worstDrift > limit {
+		warnings = append(warnings, fmt.Sprintf(
+			"the optimiser's predicted state of charge and this executor's projection disagree by %.2f%% at %s, more than the %.1f%% allowed, so idle windows keep the measured projection; check that victron.battery_capacity_kwh matches the capacity the optimiser models and that the efficiencies agree",
+			worstDrift, worstDriftAt.UTC().Format(time.RFC3339), limit))
 	}
 	return out, warnings, nil
 }
@@ -472,14 +414,10 @@ func classify(s mimirheim.Step, opt Options) Intent {
 // PV. The battery is still kept out of the grid by the restriction bit.
 func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, victron.Restrictions, bool) {
 	restrictions := victron.RestrictNone
-	allowGridCharge := opt.Policy.AllowGridCharge
-	if ps.Intent == IntentFullCharge && opt.FullCharge != nil {
-		allowGridCharge = opt.FullCharge.AllowGridCharge
-	}
-	if !allowGridCharge {
+	if !opt.Policy.AllowGridCharge {
 		restrictions |= victron.RestrictGridToBat
 	}
-	if !opt.Policy.AllowBatteryExport || ps.Intent == IntentFullCharge {
+	if !opt.Policy.AllowBatteryExport {
 		restrictions |= victron.RestrictBatToGrid
 	}
 
@@ -488,8 +426,23 @@ func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, 
 	strategy := victron.StrategyTargetSoc
 	switch ps.Intent {
 	case IntentIdle:
+		// SELFCONSUME tells the controller to ignore the target and follow
+		// the house; upstream clears TargetSoc entirely for such a window.
+		// That is a fair choice for a window where the plan has nothing for
+		// the battery to do, and the wrong one for a window where the
+		// optimiser deliberately parked it at a particular state of charge.
+		// A hold at the top is exactly the second kind: self-consuming
+		// through it would let the household load pull the battery back down,
+		// the cells would never balance, and the optimiser - which resets
+		// only on a measured arrival at the top - would keep asking.
+		//
+		// So the option applies only where the optimiser expressed no
+		// opinion. Where it published a state of charge for the step, that is
+		// an instruction, and TARGETSOC is what executes it.
 		if opt.Policy.IdleStrategy == "selfconsume" {
-			strategy = victron.StrategySelfConsume
+			if _, planned := s.PredictedSocPercent(opt.CapacityKWh); !planned {
+				strategy = victron.StrategySelfConsume
+			}
 		}
 	case IntentExport:
 		// Trading windows must be able to push into the grid, but only when
@@ -506,6 +459,60 @@ func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, 
 	return strategy, restrictions, feedIn
 }
 
+// holdsItsSoc reports whether a step asks for no battery power, which is what
+// a hold looks like. Whether it really holds is decided per window rather than
+// per step, by socHoldTolerance below.
+func holdsItsSoc(s ProjectedStep) bool { return s.BatteryKW == 0 }
+
+// socHoldTolerance is how far the state of charge may move across a window of
+// zero-power steps before the window stops counting as a hold.
+//
+// It is what keeps the step that arrives at a hold's target out of the hold
+// itself. The controller ramps linearly from the state of charge it measures
+// to TargetSoc across the whole window, so folding the arrival into the hold
+// stretches it over the hold's entire length: a battery that starts a
+// two-hour hold at 98% would be walked up to 100% over those two hours and
+// reach the top just as the window ends. Dwelling at the top is the only
+// thing that balances the cells, and that dwell would be zero. Kept apart,
+// the arrival gets its own short window and the hold that follows is flat.
+//
+// It is measured from the start of the window rather than per step, so a slow
+// drift cannot accumulate across a long merge: eight steps of a tenth of a
+// percent each are a climb of most of a percent, however gentle each one
+// looks. It is not zero because the deadband lets a little real power through,
+// and splitting a window over a tenth of a percent everywhere would spend
+// slots out of a budget of 48 on differences nothing depends on.
+//
+// It applies only to a window that is drifting and outside a battery-care
+// hold. A window that is deliberately flat - every step holding the state of charge exactly, which is what the
+// optimiser plans when it parks the battery somewhere - never merges with one
+// that is not, whatever the size of the difference. The controller reaches
+// TargetSoc at the *end* of a window, so any shortfall at all is stretched
+// across the whole of it, and it does not treat a measured 99.9% as full: a
+// hold entered a twentieth of a percent low would spend its whole length
+// climbing and dwell for none of it.
+//
+// Keying that on flatness rather than on where the hold sits is what makes it
+// independent of the target. The optimiser's care target is its own setting
+// and need not be this executor's battery.max_soc, or 100 at all.
+//
+// Flatness alone is not enough for a care hold, because the optimiser
+// constrains one as "at or above the target" rather than as equality: a small
+// surplus can keep trickling in throughout, and then no step is flat and the
+// arrival has nothing to distinguish it. There the optimiser says outright
+// which steps it held, and ProjectedStep.CareDwell carries the answer.
+const socHoldTolerance = 0.1
+
+// socHoldEpsilon is what counts as no movement at all. See socHoldTolerance.
+const socHoldEpsilon = 1e-9
+
+// flatHold reports whether a step asks for no battery power and no movement
+// at all, which is what the optimiser plans for a deliberate hold. See
+// socHoldTolerance.
+func flatHold(s ProjectedStep) bool {
+	return holdsItsSoc(s) && math.Abs(s.SocEnd-s.SocStart) <= socHoldEpsilon
+}
+
 // pack merges neighbouring steps that ask for the same window and turns them
 // into Victron slots.
 //
@@ -514,32 +521,49 @@ func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, 
 // charge linearly towards TargetSoc across a window, so merging steps of
 // equal power keeps the trajectory intact while merging steps of different
 // power would flatten it.
-func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victron.Slot, []Intent, int, []string) {
+//
+// The same ramp is why a window with no battery power in it is not always
+// mergeable with the next one: see holdsItsSoc.
+func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victron.Slot, int, []string) {
 	var warnings []string
 	if powerTolerance < 0 {
 		powerTolerance = 0
 	}
 
 	type group struct {
-		start    time.Time
-		end      time.Time
-		target   float64
-		strategy victron.Strategy
-		restrict victron.Restrictions
-		feedIn   bool
-		power    float64
-		intent   Intent
-		steps    int
+		start      time.Time
+		end        time.Time
+		target     float64
+		strategy   victron.Strategy
+		restrict   victron.Restrictions
+		feedIn     bool
+		power      float64
+		intent     Intent
+		holds      bool
+		flat       bool
+		inCareHold bool
+		careDwell  bool
+		socStart   float64
+		steps      int
 	}
 	var groups []group
 	for _, s := range steps {
 		if len(groups) > 0 {
 			g := &groups[len(groups)-1]
-			// The intent is part of the shape: a full-charge hold and an
-			// ordinary idle window can look identical otherwise, and merging
-			// them would hide where the injected window ends.
+			// The intent is part of the shape: two windows that look
+			// identical otherwise can mean different things, and merging
+			// them would hide the boundary between them.
 			sameShape := g.strategy == s.Strategy && g.restrict == s.Restrictions &&
-				g.feedIn == s.AllowGridFeedIn && g.intent == s.Intent
+				g.feedIn == s.AllowGridFeedIn && g.intent == s.Intent &&
+				g.holds == holdsItsSoc(s) && g.flat == flatHold(s) &&
+				g.inCareHold == s.InCareHold && g.careDwell == s.CareDwell
+			// A drifting window of zero-power steps stays one window only
+			// while it is still near the state of charge it started at. A
+			// deliberately flat one cannot drift at all, and the check above
+			// has already kept the step that climbs into it out.
+			if sameShape && g.holds && !g.flat && math.Abs(s.SocEnd-g.socStart) > socHoldTolerance {
+				sameShape = false
+			}
 			contiguous := !s.Start.After(g.end)
 			samePower := math.Abs(g.power-s.BatteryKW) <= powerTolerance
 			if sameShape && contiguous && samePower {
@@ -552,7 +576,9 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 		groups = append(groups, group{
 			start: s.Start, end: s.End(), target: s.SocEnd,
 			strategy: s.Strategy, restrict: s.Restrictions, feedIn: s.AllowGridFeedIn,
-			power: s.BatteryKW, intent: s.Intent, steps: 1,
+			power: s.BatteryKW, intent: s.Intent, holds: holdsItsSoc(s),
+			flat: flatHold(s), inCareHold: s.InCareHold, careDwell: s.CareDwell,
+			socStart: s.SocStart, steps: 1,
 		})
 	}
 
@@ -568,7 +594,6 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 	}
 
 	slots := make([]victron.Slot, 0, len(groups))
-	intents := make([]Intent, 0, len(groups))
 	for _, g := range groups {
 		target := g.target
 		if target < minWritableTargetSoc {
@@ -588,9 +613,8 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			Strategy:        g.strategy,
 			Flags:           victron.FlagNone,
 		})
-		intents = append(intents, g.intent)
 	}
-	return slots, intents, truncated, warnings
+	return slots, truncated, warnings
 }
 
 // minWritableTargetSoc is the lowest target SOC that venus-dynamicess still

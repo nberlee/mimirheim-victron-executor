@@ -32,9 +32,6 @@ mqtt:
   # Read only so that a failed solve reported by the optimiser shows up in
   # the log. It never feeds the schedule.
   status_topic: "mimir/status/last_solve"
-  # The price forecast. Mimirheim's schedule payload carries no prices, so
-  # this topic is what makes policy.full_charge.prefer_cheapest_window work.
-  prices_topic: "mimir/input/prices"
 
   qos: 1
   keep_alive: "30s"
@@ -158,6 +155,12 @@ policy:
   # Strategy for steps that leave the battery alone: targetsoc executes the
   # plan (deficit and surplus go to the grid), selfconsume lets the battery
   # follow the house and ignore the target.
+  # selfconsume applies only to idle windows the optimiser published no state
+  # of charge for. Where it published one - a planned hold at the top, for
+  # instance - targetsoc is used regardless, because selfconsume makes the
+  # controller discard the target and follow the house instead. Mimirheim
+  # publishes a state of charge for every step, so against its schedules this
+  # setting has no effect and the executor says so at startup.
   idle_strategy: "targetsoc"
   # Battery power below this is treated as optimiser noise.
   idle_threshold_kw: 0.05
@@ -170,18 +173,10 @@ policy:
   # How often freshness is re-checked and the plan re-applied.
   reevaluate_interval: "1m"
 
-  # Periodic full charge, needed when BatteryLife is disabled: nothing else
-  # in the stack ever takes the battery to 100% and the BMS loses its
-  # calibration.
-  full_charge:
-    enabled: true
-    interval: "336h" # 14 days
-    hold_duration: "2h"
-    success_soc: 98.0
-    target_soc: 100.0
-    allow_grid_charge: true
-    prefer_cheapest_window: true
-    max_delay_after_due: "24h"
+  # Battery care - the periodic climb to 100% that keeps a lithium pack's
+  # cells balanced - is the optimiser's job, not this executor's. Mimirheim
+  # plans it inside the solve, so the cost of reaching the top is traded off
+  # against prices; configure it there, under the battery it applies to.
 
 state:
   path: "/data/mimirheim-victron-executor/state.json"

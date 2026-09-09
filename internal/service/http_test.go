@@ -72,21 +72,6 @@ func TestHTTPEndpoints(t *testing.T) {
 	if store.Get().OverrideDisabled {
 		t.Error("the override was not cleared")
 	}
-
-	// Forcing a full charge.
-	rec = httptest.NewRecorder()
-	svc.handleFullChargeForce(rec, httptest.NewRequest(http.MethodPost, "/full-charge/force", nil))
-	if rec.Code != http.StatusOK || !store.Get().FullChargeForced {
-		t.Errorf("POST /full-charge/force = %d, forced = %t", rec.Code, store.Get().FullChargeForced)
-	}
-
-	// Marking one as done clears the request again.
-	rec = httptest.NewRecorder()
-	svc.handleFullChargeMarkSuccess(rec, httptest.NewRequest(http.MethodPost, "/full-charge/mark-success", nil))
-	st := store.Get()
-	if rec.Code != http.StatusOK || st.LastFullChargeSuccess == nil || st.FullChargeForced {
-		t.Errorf("POST /full-charge/mark-success = %d, state = %+v", rec.Code, st)
-	}
 }
 
 func TestServeHTTPBindsAndStops(t *testing.T) {

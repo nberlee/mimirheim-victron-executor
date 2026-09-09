@@ -1,9 +1,8 @@
-// Package policy holds the household rules: which schedules may be executed
-// at all, and when the battery must be taken to a full charge.
+// Package policy holds the household rules about which schedules may be
+// executed at all.
 //
-// Nothing in this package writes anything. It answers two questions:
-// "is this schedule trustworthy?" and "does a full charge have to be injected
-// right now?".
+// Nothing in this package writes anything. It answers one question: is this
+// schedule trustworthy?
 package policy
 
 import (

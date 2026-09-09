@@ -318,53 +318,6 @@ func TestEvaluateFallsBackToPredictedSoc(t *testing.T) {
 	}
 }
 
-func TestFullChargeMarksSuccessFromMeasuredSoc(t *testing.T) {
-	now := fixtureSolve.Add(5 * time.Minute)
-	// The battery is already above the success threshold.
-	vc := &fakeVictron{live: true, soc: 99, socOK: true}
-	svc, store := testService(t, now, vc)
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.LastFullChargeSuccess == nil {
-		t.Fatal("a battery above the success threshold records the calibration")
-	}
-	if st.FullChargeInProgressSince != nil {
-		t.Error("no full charge should be in progress")
-	}
-	if svc.Snapshot().FullChargeInjected {
-		t.Error("no window needs to be injected when the battery is already full")
-	}
-}
-
-func TestFullChargeInProgressSurvivesRestart(t *testing.T) {
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 60, socOK: true}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.FullChargeInProgressSince == nil {
-		t.Fatalf("a full charge is due on a fresh installation: %s", svc.Snapshot().FullChargeReason)
-	}
-	started := *st.FullChargeInProgressSince
-	if !svc.Snapshot().FullChargeInjected {
-		t.Error("the window should have been injected into the plan")
-	}
-
-	// A later cycle must keep the same window start.
-	svc.now = func() time.Time { return now.Add(20 * time.Minute) }
-	svc.evaluate(context.Background())
-	if got := *store.Get().FullChargeInProgressSince; !got.Equal(started) {
-		t.Errorf("window start moved from %s to %s", started, got)
-	}
-}
-
 func TestWriteFailureLeavesTheServiceUnhealthy(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	// The write failed before it changed anything.
@@ -676,40 +629,6 @@ func TestPartialWriteCanBeLeftAloneByConfiguration(t *testing.T) {
 	}
 }
 
-func TestDryRunDoesNotRecordAFullChargeAttempt(t *testing.T) {
-	// A day-long dry run must not start, age and abandon an attempt that
-	// would then throttle the first real full charge.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: false, soc: 60, socOK: true}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if !svc.Snapshot().FullChargeInjected {
-		t.Fatal("the dry run should still show the window it would inject")
-	}
-	st := store.Get()
-	if st.FullChargeInProgressSince != nil || st.FullChargeLastAbandoned != nil {
-		t.Errorf("a dry run recorded a full-charge attempt: %+v", st)
-	}
-}
-
-func TestDryRunStillRecordsMeasuredSuccess(t *testing.T) {
-	// The battery really was full, whatever the executor was allowed to write.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: false, soc: 99, socOK: true}
-	svc, store := testService(t, now, vc)
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if store.Get().LastFullChargeSuccess == nil {
-		t.Error("a measured state of charge above the threshold is a calibration, dry run or not")
-	}
-}
-
 func TestBatteryLimitsAreWritten(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true}
@@ -736,53 +655,6 @@ func TestBatteryLimitsAreWritten(t *testing.T) {
 	}
 }
 
-func TestNoAttemptRecordedWhileLocalModeIsNotEnabled(t *testing.T) {
-	// The documented commissioning step runs live with set_mode_when_valid
-	// off. Nothing is executed then, so an attempt recorded now would age,
-	// be abandoned, and throttle the first real full charge.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 60, socOK: true, mode: victron.ModeOff}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Victron.SetModeWhenValid = false
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if len(vc.applies) != 1 {
-		t.Fatalf("apply called %d times: %s", len(vc.applies), svc.Snapshot().LastError)
-	}
-	if st := store.Get(); st.FullChargeInProgressSince != nil {
-		t.Errorf("an attempt was recorded although Dynamic ESS is off: %+v", st)
-	}
-}
-
-func TestMeasuredSuccessDuringARunningAttemptIsRecorded(t *testing.T) {
-	// The threshold can be crossed while an attempt is running and that
-	// cycle's write fails. The observation must survive it.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{
-		live: true, soc: 99, socOK: true, mode: victron.ModeLocal,
-		applyErr: context.DeadlineExceeded,
-	}
-	svc, store := testService(t, now, vc)
-	started := now.Add(-time.Hour)
-	if _, err := store.Update(func(s *state.State) { s.FullChargeInProgressSince = &started }); err != nil {
-		t.Fatal(err)
-	}
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.FullChargeSocReached == nil || st.LastFullChargeSuccess == nil {
-		t.Fatalf("the threshold crossing was not recorded: %+v", st)
-	}
-	if st.FullChargeInProgressSince == nil {
-		t.Error("the attempt must stay open so the hold can finish")
-	}
-}
-
 func TestEvaluationIsBoundedEvenWhenAReadHangs(t *testing.T) {
 	// A D-Bus read that never answers must not hold the apply lock, and with
 	// it the HTTP override, for the life of the process.
@@ -801,124 +673,6 @@ func TestEvaluationIsBoundedEvenWhenAReadHangs(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the evaluation never returned; a hanging read is not bounded")
-	}
-}
-
-func TestCompletedHoldClearsTheAttemptAndDropsTheWindow(t *testing.T) {
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 99, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	started := now.Add(-4 * time.Hour)
-	reached := now.Add(-svc.cfg.Policy.FullCharge.HoldDuration.D())
-	if _, err := store.Update(func(s *state.State) {
-		s.FullChargeInProgressSince = &started
-		s.FullChargeSocReached = &reached
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if svc.Snapshot().FullChargeInjected {
-		t.Error("the hold is over, so the written plan must not hold the target any more")
-	}
-	st := store.Get()
-	if st.FullChargeInProgressSince != nil || st.FullChargeSocReached != nil {
-		t.Errorf("the attempt was not cleared: %+v", st)
-	}
-}
-
-func TestElapsedFullChargeHoldIsFailedClosedWhenItCannotBeReplaced(t *testing.T) {
-	// The hold is over and the replacement plan cannot be written. The plan
-	// still on the GX holds the battery at the target, so it must be
-	// switched off even though its solve time is recent.
-	writeTime := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 99, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, writeTime, vc)
-
-	holdEnds := writeTime.Add(10 * time.Minute)
-	if _, err := store.Update(func(s *state.State) {
-		solve := fixtureSolve
-		s.LastScheduleSolve = &solve
-		w := writeTime
-		s.LastSuccessfulWrite = &w
-		s.FullChargeHoldEnds = &holdEnds
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Just after the hold ended, with no new schedule to write.
-	svc.now = func() time.Time { return holdEnds.Add(time.Minute) }
-	svc.evaluate(context.Background())
-
-	if vc.disables != 1 {
-		t.Fatalf("Dynamic ESS disabled %d times, want once: the written hold is over", vc.disables)
-	}
-	if vc.mode != victron.ModeOff {
-		t.Errorf("mode = %d, want 0", int(vc.mode))
-	}
-}
-
-func TestFullChargeHoldStillRunningKeepsThePlan(t *testing.T) {
-	writeTime := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 99, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, writeTime, vc)
-
-	holdEnds := writeTime.Add(2 * time.Hour)
-	if _, err := store.Update(func(s *state.State) {
-		solve := fixtureSolve
-		s.LastScheduleSolve = &solve
-		w := writeTime
-		s.LastSuccessfulWrite = &w
-		s.FullChargeHoldEnds = &holdEnds
-	}); err != nil {
-		t.Fatal(err)
-	}
-	svc.now = func() time.Time { return writeTime.Add(10 * time.Minute) }
-	svc.evaluate(context.Background())
-
-	if vc.disables != 0 {
-		t.Error("the hold is still running, so the plan must keep running too")
-	}
-}
-
-func TestWrittenFullChargeHoldEndIsPersisted(t *testing.T) {
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 60, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.FullChargeHoldEnds == nil {
-		t.Fatalf("a written full-charge window must record when its hold ends: %+v", st)
-	}
-	if !st.FullChargeHoldEnds.After(now) {
-		t.Errorf("hold ends at %s, which is not after %s", st.FullChargeHoldEnds, now)
-	}
-}
-
-func TestHoldEndIsNotRecordedWhileLocalModeIsOff(t *testing.T) {
-	// With set_mode_when_valid off nothing is executed, so no marker may be
-	// left behind that would make a later cycle switch off a Dynamic ESS that
-	// was never on.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 60, socOK: true, mode: victron.ModeOff}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Victron.SetModeWhenValid = false
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if len(vc.applies) != 1 {
-		t.Fatalf("apply called %d times: %s", len(vc.applies), svc.Snapshot().LastError)
-	}
-	if got := store.Get().FullChargeHoldEnds; got != nil {
-		t.Errorf("hold end recorded as %s although Dynamic ESS is off", got)
 	}
 }
 
@@ -942,30 +696,6 @@ func TestFailSafeDoesNotForceAModeItNeverSet(t *testing.T) {
 	}
 }
 
-func TestTruncatedFullChargeWindowIsNotRecordedAsAnAttempt(t *testing.T) {
-	// The window did not fit in the slots, so nothing of it reached the GX.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 60, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-	// One slot only: the plan is truncated to its first window, and the
-	// full-charge window starts later.
-	svc.cfg.Victron.MaxSlots = 1
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if len(vc.applies) != 1 {
-		t.Fatalf("apply called %d times: %s", len(vc.applies), svc.Snapshot().LastError)
-	}
-	if svc.Snapshot().FullChargeInjected {
-		return // the window did fit; nothing to assert
-	}
-	if st := store.Get(); st.FullChargeInProgressSince != nil {
-		t.Errorf("an attempt was recorded although its window was truncated away: %+v", st)
-	}
-}
-
 func TestNothingIsWrittenThatCouldNotBeRecorded(t *testing.T) {
 	// The record is committed before the schedule reaches the GX, so a state
 	// file that cannot be written stops the cycle before local mode is ever
@@ -975,7 +705,6 @@ func TestNothingIsWrittenThatCouldNotBeRecorded(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeOff}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 
@@ -1028,8 +757,12 @@ func TestDryRunFallbackKeepsTheWrittenPlanRecord(t *testing.T) {
 	svc.now = func() time.Time { return fixtureSolve.Add(time.Hour) }
 	svc.evaluate(context.Background())
 
-	if store.Get().FullChargeHoldEnds != nil {
-		t.Error("the dry run had no hold marker to clear")
+	st := store.Get()
+	if st.LastScheduleSolve == nil || !st.LastScheduleSolve.Equal(fixtureSolve) {
+		t.Errorf("the dry run replaced the record of the plan on the GX: %v", st.LastScheduleSolve)
+	}
+	if st.LastSuccessfulWrite == nil || !st.LastSuccessfulWrite.Equal(writeTime) {
+		t.Errorf("the dry run moved the write time to %v, want %s", st.LastSuccessfulWrite, writeTime)
 	}
 }
 
@@ -1140,7 +873,6 @@ func TestTheMarkerIsClearedWhenNothingWasChanged(t *testing.T) {
 		applyErr: context.DeadlineExceeded, applyWrites: 0, applyAttempts: 0,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 	svc.evaluate(context.Background())
@@ -1161,7 +893,6 @@ func TestAPartialWriteLeavesTheMarkerUntilItIsSwitchedOff(t *testing.T) {
 		disableErr: context.DeadlineExceeded,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 	svc.evaluate(context.Background())
@@ -1191,7 +922,6 @@ func TestALostStateSaveLeavesTheMarkerBehind(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeOff, disableErr: context.DeadlineExceeded}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 
 	dir := filepath.Dir(store.Path())
@@ -1300,7 +1030,6 @@ func TestTheSameSolveIsNotWrittenAgainAfterAPartialWrite(t *testing.T) {
 		applyErr: context.DeadlineExceeded, applyWrites: 7,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 	svc.evaluate(context.Background())
@@ -1323,40 +1052,6 @@ func TestTheSameSolveIsNotWrittenAgainAfterAPartialWrite(t *testing.T) {
 	}
 }
 
-func TestTheMeasuredHoldDeadlineOutranksTheWrittenOne(t *testing.T) {
-	// The deadline the GX was told about was written before the battery
-	// reached the threshold, from a projection that could only estimate when
-	// that would happen. Once the measured instant is known it governs, even
-	// if the corrective write never reached the GX.
-	writeTime := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, writeTime, vc)
-	// Short enough that the fixture schedule is still fresh at the deadline.
-	svc.cfg.Policy.FullCharge.HoldDuration = config.Duration(10 * time.Minute)
-	hold := svc.cfg.Policy.FullCharge.HoldDuration.D()
-	reached := writeTime
-	// The written plan believes the hold runs an hour longer than it does.
-	written := reached.Add(hold + time.Hour)
-	if _, err := store.Update(func(x *state.State) {
-		solve := fixtureSolve
-		x.LastScheduleSolve = &solve
-		w := writeTime
-		x.LastSuccessfulWrite = &w
-		x.FullChargeSocReached = &reached
-		x.FullChargeHoldEnds = &written
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Just past the measured deadline, and still well inside the written one.
-	svc.now = func() time.Time { return reached.Add(hold + time.Minute) }
-	svc.evaluate(context.Background())
-
-	if vc.mode != victron.ModeOff {
-		t.Errorf("mode = %d, want the hold that is really over switched off", int(vc.mode))
-	}
-}
-
 func TestTheSolveIsRememberedBeforeTheWriteNotAfterIt(t *testing.T) {
 	// A crash between the mode write taking effect and the failure being
 	// handled would otherwise lose the record, and the successor would write
@@ -1364,7 +1059,6 @@ func TestTheSolveIsRememberedBeforeTheWriteNotAfterIt(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeOff}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 
 	var duringApply state.State
 	vc.onApply = func() { duringApply = store.Get() }
@@ -1386,7 +1080,6 @@ func TestTheAntiFlapRecordIsNotKeptWhenTheModeCannotBeEnabled(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeOff}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	svc.cfg.Victron.SetModeWhenValid = false
 
 	var duringApply state.State
@@ -1410,7 +1103,6 @@ func TestDisableOnPartialWriteFalseIsNotUndoneByTheNextCycle(t *testing.T) {
 		applyErr: context.DeadlineExceeded, applyWrites: 7,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	svc.cfg.Victron.DisableOnPartialWrite = false
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
@@ -1425,52 +1117,6 @@ func TestDisableOnPartialWriteFalseIsNotUndoneByTheNextCycle(t *testing.T) {
 	svc.evaluate(context.Background())
 	if vc.disables != 0 {
 		t.Errorf("Dynamic ESS was disabled %d times despite the option", vc.disables)
-	}
-}
-
-// The measured deadline has to reach the record the fail-safe reads before
-// settleFullCharge clears the timestamps it is derived from. Otherwise a
-// replacement write that never lands leaves the GX holding until the later,
-// projected deadline.
-func TestTheMeasuredDeadlineSurvivesTheCompletionThatClearsIt(t *testing.T) {
-	writeTime := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 90, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, writeTime, vc)
-	// Short enough that the fixture schedule is still fresh at the deadline.
-	svc.cfg.Policy.FullCharge.HoldDuration = config.Duration(10 * time.Minute)
-	hold := svc.cfg.Policy.FullCharge.HoldDuration.D()
-	reached := writeTime
-	projected := reached.Add(hold + time.Hour)
-	if _, err := store.Update(func(x *state.State) {
-		started := writeTime.Add(-time.Hour)
-		x.FullChargeInProgressSince = &started
-		x.FullChargeSocReached = &reached
-		x.FullChargeHoldEnds = &projected
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// The state as it stands once the completion has been settled, which is
-	// what a process that died here would leave behind.
-	var settled state.State
-	vc.onApply = func() { settled = store.Get() }
-
-	svc.now = func() time.Time { return reached.Add(hold + time.Minute) }
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: writeTime})
-	svc.evaluate(context.Background())
-
-	if len(vc.applies) != 1 {
-		t.Fatalf("apply called %d times: %s", len(vc.applies), svc.Snapshot().LastError)
-	}
-	if settled.FullChargeSocReached != nil {
-		t.Fatal("the completed attempt should have been cleared")
-	}
-	if settled.FullChargeHoldEnds == nil {
-		t.Fatal("the deadline the fail-safe reads was dropped with the attempt")
-	}
-	if settled.FullChargeHoldEnds.After(reached.Add(hold)) {
-		t.Errorf("recorded hold end = %s, want no later than the measured %s",
-			settled.FullChargeHoldEnds, reached.Add(hold))
 	}
 }
 
@@ -1493,7 +1139,6 @@ func TestASettingChangedAfterAPartialWriteDoesNotStrandTheSolve(t *testing.T) {
 				applyErr: context.DeadlineExceeded, applyWrites: 7,
 			}
 			svc, store := testService(t, now, vc)
-			svc.cfg.Policy.FullCharge.Enabled = false
 			svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
 			svc.evaluate(context.Background())
 			if store.Get().PartiallyWrittenSolve == nil {
@@ -1547,7 +1192,6 @@ func TestAnEarlierUnaccountedWriteIsNotClearedByALaterAttempt(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	// Neither authority switches anything off, which is what lets a later
 	// attempt run at all while an earlier write is still unaccounted for.
 	svc.cfg.Policy.FallbackOnInvalid = config.FallbackLeaveMode
@@ -1572,61 +1216,6 @@ func TestAnEarlierUnaccountedWriteIsNotClearedByALaterAttempt(t *testing.T) {
 	}
 }
 
-func TestAHoldWhoseProgressCannotBeRecordedIsNotWritten(t *testing.T) {
-	// Without the recorded instant the window would carry the projected
-	// deadline, which can be later than the measured one. Writing that and
-	// then crashing leaves the battery held past its time.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 99, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	started := now.Add(-time.Hour)
-	if _, err := store.Update(func(x *state.State) { x.FullChargeInProgressSince = &started }); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := filepath.Dir(store.Path())
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Skipf("cannot make the directory read-only: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if len(vc.applies) != 0 {
-		t.Errorf("apply called %d times, want none while the hold cannot be recorded", len(vc.applies))
-	}
-}
-
-func TestTheMeasuredDeadlineSurvivesTheFullChargePolicyBeingSwitchedOff(t *testing.T) {
-	// Switching future full charges off does not undo the deadline of one
-	// that is already executing on the GX.
-	writeTime := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, writeTime, vc)
-	hold := svc.cfg.Policy.FullCharge.HoldDuration.D()
-	svc.cfg.Policy.FullCharge.Enabled = false
-	reached := writeTime
-	projected := reached.Add(hold + time.Hour)
-	if _, err := store.Update(func(x *state.State) {
-		solve := fixtureSolve
-		x.LastScheduleSolve = &solve
-		w := writeTime
-		x.LastSuccessfulWrite = &w
-		x.FullChargeSocReached = &reached
-		x.FullChargeHoldEnds = &projected
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc.now = func() time.Time { return reached.Add(hold + time.Minute) }
-	svc.evaluate(context.Background())
-
-	if vc.mode != victron.ModeOff {
-		t.Errorf("mode = %d, want the hold that is really over switched off", int(vc.mode))
-	}
-}
-
 func TestANewSolveReplacesTheRecordOfAnOlderPartialWrite(t *testing.T) {
 	// The record names the solve it is about, so it must describe the attempt
 	// being made now. Keeping an older solve's record would leave the current
@@ -1634,7 +1223,6 @@ func TestANewSolveReplacesTheRecordOfAnOlderPartialWrite(t *testing.T) {
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeOff}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	older := fixtureSolve.Add(-time.Hour)
 	if _, err := store.Update(func(x *state.State) { x.PartiallyWrittenSolve = &older }); err != nil {
 		t.Fatal(err)
@@ -1659,7 +1247,6 @@ func TestAnAttemptThatChangedNothingClearsOnlyItsOwnRecord(t *testing.T) {
 		applyErr: context.DeadlineExceeded,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	svc.cfg.Policy.FallbackOnInvalid = config.FallbackLeaveMode
 	svc.cfg.Victron.DisableOnPartialWrite = false
 	began := now.Add(-time.Minute)
@@ -1690,7 +1277,6 @@ func TestAFailedPartialWriteDisableIsRetriedUnderLeaveMode(t *testing.T) {
 		disableErr: context.DeadlineExceeded,
 	}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
 	svc.cfg.Policy.FallbackOnInvalid = config.FallbackLeaveMode
 
 	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
@@ -1710,179 +1296,13 @@ func TestAFailedPartialWriteDisableIsRetriedUnderLeaveMode(t *testing.T) {
 	}
 }
 
-func TestSwitchingTheFullChargePolicyOffDropsARunningAttempt(t *testing.T) {
-	// The next plan will not contain the hold, so the attempt is over.
-	// Leaving its timestamps behind would have them describe something that
-	// is no longer on the GX.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.Enabled = false
-	started := now.Add(-time.Hour)
-	reached := now.Add(-time.Minute)
-	if _, err := store.Update(func(x *state.State) {
-		x.FullChargeInProgressSince = &started
-		x.FullChargeSocReached = &reached
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.FullChargeInProgressSince != nil || st.FullChargeSocReached != nil {
-		t.Errorf("the dropped attempt left timestamps behind: %+v", st)
-	}
-}
-
-func TestAFullChargeAttemptThatCannotBeRecordedIsNotLeftRunning(t *testing.T) {
-	// The GX would be executing a full-charge window that no record calls
-	// running. The next cycle would see a battery at the target with no
-	// attempt in progress, treat it as already full, and write a plan without
-	// the window - so the hold would never be served.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 40, socOK: true, mode: victron.ModeOff}
-	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
-
-	dir := filepath.Dir(store.Path())
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	vc.onApply = func() {
-		if err := os.Chmod(dir, 0o500); err != nil {
-			t.Skipf("cannot make the directory read-only: %v", err)
-		}
-	}
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if !svc.Snapshot().FullChargeInjected {
-		t.Skip("this schedule got no full-charge window; nothing to record")
-	}
-	if vc.mode != victron.ModeOff {
-		t.Errorf("mode = %d, want a window that could not be recorded switched off", int(vc.mode))
-	}
-	if svc.Snapshot().Healthy {
-		t.Error("a cycle whose result could not be recorded is not healthy")
-	}
-}
-
-func TestSwitchingTheFullChargePolicyOffKeepsTheMeasuredDeadline(t *testing.T) {
-	// Dropping the attempt must hand its deadline over first, exactly as a
-	// normal completion does. The window on the GX may hold until a later,
-	// projected deadline, and if the replacement never lands this record is
-	// the only thing that still knows when it was really over.
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{
-		live: true, soc: 50, socOK: true, mode: victron.ModeLocal,
-		applyErr: context.DeadlineExceeded,
-	}
-	svc, store := testService(t, now, vc)
-	hold := svc.cfg.Policy.FullCharge.HoldDuration.D()
-	svc.cfg.Policy.FullCharge.Enabled = false
-	// Nothing switches the mode off here, so the window stays on the GX and
-	// its deadline is the only thing that can end the hold.
-	svc.cfg.Policy.FallbackOnInvalid = config.FallbackLeaveMode
-	svc.cfg.Victron.DisableOnPartialWrite = false
-	started := now.Add(-time.Hour)
-	reached := now.Add(-time.Minute)
-	projected := reached.Add(hold + time.Hour)
-	if _, err := store.Update(func(x *state.State) {
-		x.FullChargeInProgressSince = &started
-		x.FullChargeSocReached = &reached
-		x.FullChargeHoldEnds = &projected
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-	svc.evaluate(context.Background())
-
-	st := store.Get()
-	if st.FullChargeHoldEnds == nil {
-		t.Fatal("the deadline the fail-safe reads was dropped with the attempt")
-	}
-	if st.FullChargeHoldEnds.After(reached.Add(hold)) {
-		t.Errorf("hold end = %s, want no later than the measured %s", st.FullChargeHoldEnds, reached.Add(hold))
-	}
-}
-
-func TestNoHoldDeadlineIsInventedWhenNoWindowWasWritten(t *testing.T) {
-	// A nil hold record means no full-charge window is on the GX. Inventing a
-	// deadline for a window that is not there makes the fail-safe switch off
-	// a perfectly good schedule when that time arrives.
-	now := fixtureSolve.Add(5 * time.Minute)
-	for _, tc := range []struct {
-		name string
-		edit func(*Service)
-	}{
-		{"policy switched off mid-attempt", func(s *Service) { s.cfg.Policy.FullCharge.Enabled = false }},
-		{"attempt completed normally", func(s *Service) {}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
-			svc, store := testService(t, now, vc)
-			hold := svc.cfg.Policy.FullCharge.HoldDuration.D()
-			tc.edit(svc)
-			started := now.Add(-2 * time.Hour)
-			reached := now.Add(-hold - time.Minute)
-			if _, err := store.Update(func(x *state.State) {
-				x.FullChargeInProgressSince = &started
-				x.FullChargeSocReached = &reached
-				// Nothing is recorded as written to the GX.
-				x.FullChargeHoldEnds = nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			svc.onMessage(mqttclient.Message{Topic: svc.cfg.MQTT.ScheduleTopic, Payload: loadSchedulePayload(t), Received: now})
-			svc.evaluate(context.Background())
-
-			if ends := store.Get().FullChargeHoldEnds; ends != nil {
-				t.Errorf("hold end = %s, want none invented for a window that was never written", ends)
-			}
-		})
-	}
-}
-
-// Only the record that says an attempt is running is worth undoing a good
-// write for. Losing the abandonment throttle costs a retry next cycle;
-// switching Dynamic ESS off over it would interrupt energy control that works.
-func TestALostAbandonmentThrottleDoesNotUndoAGoodWrite(t *testing.T) {
-	now := fixtureSolve.Add(5 * time.Minute)
-	vc := &fakeVictron{live: true, soc: 50, socOK: true, mode: victron.ModeLocal}
-	svc, store := testService(t, now, vc)
-	started := now.Add(-72 * time.Hour)
-	if _, err := store.Update(func(x *state.State) { x.FullChargeInProgressSince = &started }); err != nil {
-		t.Fatal(err)
-	}
-
-	dir := filepath.Dir(store.Path())
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Skipf("cannot make the directory read-only: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-
-	_, recorded := svc.commitFullChargeAttempt(now, store.Get(),
-		policy.FullChargeDecision{Abandon: true, Reason: "overdue"}, 50, true, false)
-
-	if !recorded {
-		t.Error("a lost abandonment throttle must not undo a schedule that was written and recorded")
-	}
-}
-
 func TestMarkersSurviveACycleThatCouldNotBeFullyRecorded(t *testing.T) {
-	// If the full-charge attempt could not be recorded the write is about to
-	// be undone. Clearing the markers first would leave a crash during that
-	// undo with nothing to recover from.
+	// When the cycle cannot record what it did, the write is about to be
+	// undone. Clearing the markers first would leave a crash during that undo
+	// with nothing to recover from.
 	now := fixtureSolve.Add(5 * time.Minute)
 	vc := &fakeVictron{live: true, soc: 40, socOK: true, mode: victron.ModeOff, disableErr: context.DeadlineExceeded}
 	svc, store := testService(t, now, vc)
-	svc.cfg.Policy.FullCharge.PreferCheapestWindow = false
 
 	dir := filepath.Dir(store.Path())
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })

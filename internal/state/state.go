@@ -1,6 +1,6 @@
 // Package state persists the small amount of state the executor must survive
-// a restart with: when the battery last reached a full charge, whether a full
-// charge is running, and whether an operator disabled the executor.
+// a restart with: what was last written to the GX, whether a write was
+// interrupted part-way, and whether an operator disabled the executor.
 package state
 
 import (
@@ -17,36 +17,6 @@ import (
 
 // State is the on-disk state document.
 type State struct {
-	// LastFullChargeSuccess is when the measured SOC last reached the
-	// configured success threshold.
-	LastFullChargeSuccess *time.Time `json:"last_full_charge_success_utc,omitempty"`
-	// FullChargeInProgressSince is the start of the window of the current
-	// full-charge attempt. It is kept so that the injected window does not
-	// move on every cycle; when a cheapest window was chosen it can lie in
-	// the future.
-	FullChargeInProgressSince *time.Time `json:"full_charge_in_progress_since_utc,omitempty"`
-	// FullChargeSocReached is when the measured SOC first reached the success
-	// threshold during the running full charge. The window is kept in the
-	// schedule until the hold duration after this moment has passed.
-	FullChargeSocReached *time.Time `json:"full_charge_soc_reached_utc,omitempty"`
-	// FullChargeLastAbandoned is when an attempt was given up because the
-	// measured SOC never reached the success threshold. It throttles the
-	// retry: without it a battery that reports at most 97% while the
-	// threshold is 98% would make the executor override every optimiser plan
-	// forever.
-	FullChargeLastAbandoned *time.Time `json:"full_charge_last_abandoned_utc,omitempty"`
-	// FullChargeHoldEnds is the end of the full-charge window that was last
-	// written to the GX.
-	//
-	// It exists because clearing the attempt is not the same as replacing
-	// what the GX is executing. Once this moment has passed, the plan in the
-	// settings holds the battery at the target for no reason, so it must be
-	// replaced or switched off even while it is otherwise still fresh.
-	FullChargeHoldEnds *time.Time `json:"full_charge_hold_ends_utc,omitempty"`
-	// FullChargeForced is set by the HTTP endpoint to request a full charge
-	// before it is due.
-	FullChargeForced bool `json:"full_charge_forced"`
-	// LastScheduleSolve is the solve time of the last accepted schedule.
 	// WriteInFlight records that a schedule was about to be written to the
 	// GX. It is set before the D-Bus writes and cleared once the result is
 	// known, so a process that dies in between leaves it behind. A successor
@@ -64,6 +34,7 @@ type State struct {
 	// is left alone until the optimiser publishes a new solve.
 	PartiallyWrittenSolve *time.Time `json:"partially_written_solve_utc,omitempty"`
 
+	// LastScheduleSolve is the solve time of the last accepted schedule.
 	LastScheduleSolve *time.Time `json:"last_schedule_solve_utc,omitempty"`
 	// LastSuccessfulWrite is when a schedule was last written to the GX.
 	// After a restart it is the reference for "how stale is what the GX is
@@ -146,15 +117,13 @@ func (s *Store) Update(fn func(*State)) (State, error) {
 // saveState writes a state document via a temporary file and a rename, so
 // that a power cut in the middle of a write cannot leave a truncated document
 // behind. The GX writes to flash, where that is a real risk.
-// saveState writes the state atomically.
 //
 // Everything that can leave the file unchanged is an error. The one thing that
 // cannot is the directory sync after the rename: by then the new state is what
 // every reader sees, and only its survival of a power cut is in question. That
 // is reported as a warning rather than an error, because telling the caller
-// the update failed when the state has already changed is what makes an
-// override or a full-charge request take effect while its operator is told it
-// did not.
+// the update failed when the state has already changed is what makes a manual
+// override take effect while its operator is told it did not.
 func (s *Store) saveState(st State) error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -191,8 +160,8 @@ func (s *Store) saveState(st State) error {
 	// A failure here is reported as a warning rather than an error, because
 	// the state file already holds the new state: every reader sees it, and
 	// only its survival of a power cut is in doubt. Calling that a failed
-	// update would be worse - it is what makes an override or a full-charge
-	// request take effect while its operator is told it did not.
+	// update would be worse - it is what makes a manual override take effect
+	// while its operator is told it did not.
 	if err := syncDir(dir); err != nil {
 		s.log.Warn("the state file was replaced but the directory entry could not be synced; the last update may not survive a power cut",
 			"state_file", s.path, "error", err)

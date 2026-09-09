@@ -36,35 +36,3 @@ func TestParseLastSolve(t *testing.T) {
 		t.Fatal("a payload without generated_at must be rejected")
 	}
 }
-
-func TestAttachPrices(t *testing.T) {
-	prices := `[{"ts":"2026-09-07T10:00:00+00:00","import_eur_per_kwh":0.20,"export_eur_per_kwh":0.10},
-	            {"ts":"2026-09-07T11:00:00+00:00","import_eur_per_kwh":0.30,"export_eur_per_kwh":0.15}]`
-	points, err := ParsePrices([]byte(prices))
-	if err != nil {
-		t.Fatalf("parse prices: %v", err)
-	}
-	sch := Schedule{Steps: []Step{
-		{Start: mustTime(t, "2026-09-07T09:45:00Z"), Duration: 15 * time.Minute}, // before the series
-		{Start: mustTime(t, "2026-09-07T10:30:00Z"), Duration: 15 * time.Minute},
-		{Start: mustTime(t, "2026-09-07T11:15:00Z"), Duration: 15 * time.Minute},
-	}}
-	if n := sch.AttachPrices(points); n != 2 {
-		t.Fatalf("attached %d prices, want 2", n)
-	}
-	if sch.Steps[0].PriceImport != nil {
-		t.Error("a step before the first price point must stay without a price")
-	}
-	if *sch.Steps[1].PriceImport != 0.20 {
-		t.Errorf("step 1 price = %v, want 0.20", *sch.Steps[1].PriceImport)
-	}
-	if *sch.Steps[2].PriceImport != 0.30 {
-		t.Errorf("step 2 price = %v, want 0.30", *sch.Steps[2].PriceImport)
-	}
-	if sch.HasPrices() {
-		t.Error("HasPrices must stay false while one step has none")
-	}
-	if _, err := ParsePrices([]byte(`[]`)); err == nil {
-		t.Fatal("an empty price array must be rejected")
-	}
-}

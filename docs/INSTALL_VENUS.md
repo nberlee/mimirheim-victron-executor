@@ -198,22 +198,12 @@ tail -n 100 /var/log/mimirheim-victron-executor/current
 # stop it from writing without stopping the service (survives a restart)
 curl -sX POST localhost:8097/override/disable
 curl -sX POST localhost:8097/override/enable
-
-# battery care
-curl -sX POST localhost:8097/full-charge/force
-curl -sX POST localhost:8097/full-charge/mark-success
 ```
 
 The state file is `/data/mimirheim-victron-executor/state.json`:
 
 | field | meaning |
 | ----------------------------------- | ------------------------------------------------------------------- |
-| `last_full_charge_success_utc` | when the measured SOC last reached `policy.full_charge.success_soc` |
-| `full_charge_in_progress_since_utc` | the window start of the running attempt |
-| `full_charge_soc_reached_utc` | when the threshold was reached, which starts the hold |
-| `full_charge_last_abandoned_utc` | when an attempt was given up, which throttles the retry |
-| `full_charge_hold_ends_utc` | the end of the full-charge window that was last written, so a hold that could not be replaced can be failed closed |
-| `full_charge_forced` | set by `POST /full-charge/force` |
 | `write_in_flight_utc` | a schedule was about to be written and the result was never recorded. Set before the D-Bus writes and cleared once the outcome is known, so a crash leaves it behind; while it is set, Dynamic ESS is switched off before anything new is written |
 | `partially_written_solve_utc` | a solve whose write failed after it had already changed part of the GX. It is not written again until the optimiser publishes a new one, because retrying it at once is what flaps the mode |
 | `last_schedule_solve_utc` | the solve time of the last written schedule, the reference for "how old is the plan the GX is executing" |
@@ -221,7 +211,7 @@ The state file is `/data/mimirheim-victron-executor/state.json`:
 | `last_error` | the last failure, also on `/state` |
 | `override_disabled` | the manual override, which survives a restart |
 
-Deleting the file makes the executor believe a full charge is due and that nothing was ever written, so the first cycle applies the fallback before a fresh schedule arrives.
+Deleting the file makes the executor believe nothing was ever written, so the first cycle applies the fallback before a fresh schedule arrives.
 
 ## 9. Upgrading
 

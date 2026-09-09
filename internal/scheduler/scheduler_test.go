@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,71 +353,6 @@ func TestPackTruncatesToTheSlotLimit(t *testing.T) {
 	}
 }
 
-func TestFullChargeInjection(t *testing.T) {
-	opt := baseOptions()
-	opt.StartSoc = 90
-	opt.Battery.MaxChargeKW = 5
-	opt.FullCharge = &FullChargeWindow{
-		Start:           testNow,
-		HoldDuration:    time.Hour,
-		TargetSoc:       100,
-		AllowGridCharge: true,
-		Reason:          "test",
-	}
-	// A discharge plan that the full charge must override.
-	plan, err := Build(steps(30*time.Minute, 3, 3, 3, 3, 3, 3, 3, 3), opt)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if !plan.FullChargeInjected {
-		t.Fatal("the full charge should have been injected")
-	}
-	if plan.Steps[0].Intent != IntentFullCharge {
-		t.Errorf("first step intent = %q, want %q", plan.Steps[0].Intent, IntentFullCharge)
-	}
-	if plan.Steps[0].BatteryKW != -5 {
-		t.Errorf("first step power = %v, want the full charge power -5", plan.Steps[0].BatteryKW)
-	}
-	// 10% of 32 kWh at 5 kW and 95% efficiency is about 40 minutes, so the
-	// target is reached in the second half-hour step.
-	var reached int = -1
-	for i, s := range plan.Steps {
-		if s.SocEnd >= 100 {
-			reached = i
-			break
-		}
-	}
-	if reached < 0 {
-		t.Fatalf("the target was never reached: %+v", plan.Steps)
-	}
-	// After the hold the schedule must be followed again.
-	last := plan.Steps[len(plan.Steps)-1]
-	if last.Intent == IntentFullCharge {
-		t.Errorf("the last step is still a full charge; the hold should have ended: %+v", plan.Steps)
-	}
-	// Grid charging is allowed inside the window, so the grid-to-battery
-	// restriction must not be set there.
-	if plan.Steps[0].Restrictions.Has(victron.RestrictGridToBat) {
-		t.Error("the full-charge window forbids grid charging although the policy allows it")
-	}
-	if !plan.Steps[0].Restrictions.Has(victron.RestrictBatToGrid) {
-		t.Error("a full-charge window must never export the battery")
-	}
-}
-
-func TestFullChargeForbidsGridWhenPolicySaysSo(t *testing.T) {
-	opt := baseOptions()
-	opt.StartSoc = 90
-	opt.FullCharge = &FullChargeWindow{Start: testNow, HoldDuration: time.Hour, TargetSoc: 100}
-	plan, err := Build(steps(30*time.Minute, 0, 0, 0, 0, 0, 0), opt)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if !plan.Steps[0].Restrictions.Has(victron.RestrictGridToBat) {
-		t.Error("with full_charge.allow_grid_charge false the grid-to-battery restriction must be set")
-	}
-}
-
 func TestTargetSocFloor(t *testing.T) {
 	opt := baseOptions()
 	opt.StartSoc = 0.2
@@ -454,38 +390,6 @@ func TestBuildRejectsBadCapacity(t *testing.T) {
 	}
 }
 
-func TestFullChargeDoesNotRejectTheRestOfThePlan(t *testing.T) {
-	// The optimiser planned from a low state of charge and keeps charging
-	// after the injected window. Without clamping, that projection would run
-	// past 100% and the whole schedule would be rejected, which would mean
-	// the full charge could never happen.
-	opt := baseOptions()
-	opt.StartSoc = 60
-	opt.Battery.MaxChargeKW = 10
-	opt.Policy.ClampSoc = false
-	opt.FullCharge = &FullChargeWindow{
-		Start:           testNow,
-		HoldDuration:    30 * time.Minute,
-		TargetSoc:       100,
-		AllowGridCharge: true,
-	}
-	plan, err := Build(steps(30*time.Minute, -5, -5, -5, -5, -5, -5, -5, -5), opt)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if !plan.FullChargeInjected {
-		t.Fatal("the full charge should have been injected")
-	}
-	for i, s := range plan.Steps {
-		if s.SocEnd > 100 {
-			t.Errorf("step %d projects %.2f%%, which is impossible", i, s.SocEnd)
-		}
-	}
-	if len(plan.Warnings) == 0 {
-		t.Error("clamping after the full charge should be reported")
-	}
-}
-
 func TestSmallBatteryExportStillForbidden(t *testing.T) {
 	// The export deadband is smaller than the validation tolerance, so a step
 	// can be classified as an export without having been rejected. The
@@ -508,31 +412,6 @@ func TestSmallBatteryExportStillForbidden(t *testing.T) {
 	}
 }
 
-func TestFullChargeWindowDoesNotStartOneStepEarly(t *testing.T) {
-	// venus-dynamicess windows are start <= t < stop, so a step that ends
-	// exactly when the full charge should start does not overlap it and must
-	// keep following the optimiser.
-	opt := baseOptions()
-	opt.StartSoc = 60
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow.Add(time.Hour),
-		HoldDuration: 30 * time.Minute,
-		TargetSoc:    100,
-	}
-	plan, err := Build(steps(30*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0), opt)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	// Steps 0 and 1 end at +30m and +60m; only step 2 onwards may be the
-	// full charge.
-	if plan.Steps[1].Intent == IntentFullCharge {
-		t.Errorf("the step ending exactly at the window start was rewritten as a full charge: %+v", plan.Steps[1])
-	}
-	if plan.Steps[2].Intent != IntentFullCharge {
-		t.Errorf("step 2 intent = %q, want %q", plan.Steps[2].Intent, IntentFullCharge)
-	}
-}
-
 func TestSocDeltaPercentIsReversible(t *testing.T) {
 	// The service undoes one step of the projection to turn Mimirheim's
 	// end-of-step prediction into a starting point, so the exported helper
@@ -547,162 +426,467 @@ func TestSocDeltaPercentIsReversible(t *testing.T) {
 	}
 }
 
-func TestTruncatedFullChargeWindowIsNotReported(t *testing.T) {
-	// The full-charge window falls beyond the slots that will be written, so
-	// nothing of it reaches the GX. Reporting it as injected would record an
-	// attempt that never started, and a hold end that nothing is holding.
+// TestIdleWindowsTargetTheOptimisersPredictedSoc is the behaviour that makes a
+// balance charge planned by Mimirheim actually reach the top.
+//
+// The optimiser holds the battery at 100% by planning steps with no battery
+// power in them, which land here as idle windows. Targeting the projection's
+// own running SOC in those windows would write whatever the accumulated
+// efficiency error says - a couple of points short - and a pack held at 97%
+// never balances its cells, which is the whole purpose of the hold.
+func TestIdleWindowsTargetTheOptimisersPredictedSoc(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 60
-	opt.MaxSlots = 2
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow.Add(4 * time.Hour),
-		HoldDuration: time.Hour,
-		TargetSoc:    100,
+	// Close enough to the top that the projection and the optimiser still
+	// agree within policy.soc_tolerance_pct, which is the normal case: the
+	// last percent or so of difference is accumulated efficiency error.
+	opt.StartSoc = 91.5
+	opt.Policy.ClampSoc = true
+
+	sch := steps(30*time.Minute, -5, 0, 0)
+	// The optimiser charges to the top in the first step and then holds it.
+	for i, kwh := range []float64{32, 32, 32} {
+		v := kwh
+		sch.Steps[i].PredictedSocKWh = &v
 	}
-	// Alternating power so every step becomes its own window and the tail,
-	// including the full-charge window, is truncated away.
-	kw := make([]float64, 16)
-	for i := range kw {
-		if i%2 == 0 {
-			kw[i] = -2
-		} else {
-			kw[i] = 2
-		}
-	}
-	plan, err := Build(steps(30*time.Minute, kw...), opt)
+
+	plan, err := Build(sch, opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(plan.Slots) != 2 {
-		t.Fatalf("slots = %d, want 2", len(plan.Slots))
+	for i := 1; i < 3; i++ {
+		s := plan.Steps[i]
+		if s.Intent != IntentIdle {
+			t.Fatalf("step %d intent = %q, want %q", i, s.Intent, IntentIdle)
+		}
+		if math.Abs(s.SocEnd-100) > 1e-9 {
+			t.Errorf("step %d target soc = %.4f%%, want 100%% (the optimiser's own prediction)", i, s.SocEnd)
+		}
 	}
-	if plan.FullChargeInjected {
-		t.Error("the full-charge window was truncated away, so it must not be reported as injected")
-	}
-	if !plan.FullChargeHoldEnds.IsZero() {
-		t.Errorf("hold end = %s, want none", plan.FullChargeHoldEnds)
+	if math.Abs(plan.FinalTargetSoc-100) > 1e-9 {
+		t.Errorf("final target soc = %.4f%%, want 100%%", plan.FinalTargetSoc)
 	}
 }
 
-func TestFullChargeHoldEndComesFromTheWrittenSlots(t *testing.T) {
+// TestIdleWindowsWithoutAPredictionHoldTheProjection pins the fallback: an
+// optimiser that publishes no per-step SOC still gets a flat idle window
+// rather than one that drifts with sub-deadband noise.
+func TestIdleWindowsWithoutAPredictionHoldTheProjection(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 95
-	opt.Battery.MaxChargeKW = 10
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow,
-		HoldDuration: time.Hour,
-		TargetSoc:    100,
-	}
-	plan, err := Build(steps(30*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0), opt)
+	opt.StartSoc = 60
+
+	plan, err := Build(steps(30*time.Minute, 0.02, -0.02), opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if !plan.FullChargeInjected {
-		t.Fatal("the window should have been injected")
+	for i, s := range plan.Steps {
+		if s.Intent != IntentIdle {
+			t.Fatalf("step %d intent = %q, want %q", i, s.Intent, IntentIdle)
+		}
+		if s.SocEnd != 60 {
+			t.Errorf("step %d target soc = %v, want the unchanged 60%%", i, s.SocEnd)
+		}
 	}
-	// The reported end must be the end of a slot that is actually written.
-	var found bool
-	for _, s := range plan.Slots {
-		if s.End().Equal(plan.FullChargeHoldEnds) {
+}
+
+// TestAHoldIsNotFlattenedIntoItsOwnArrival is the packing half of the same
+// guarantee.
+//
+// The controller ramps linearly from the SOC it measures to TargetSoc across
+// the whole window. If the step that climbs to the top were merged into the
+// hold that follows, that climb would be stretched over the entire hold: a
+// battery entering a two-hour hold at 98% would be walked up to 100% over two
+// hours and arrive exactly as the window ends, so it would never dwell at the
+// top and the cells would never balance.
+func TestAHoldIsNotFlattenedIntoItsOwnArrival(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 90
+	opt.Policy.ClampSoc = true
+
+	// One charge step that gets close, then two hours of hold at the top.
+	sch := steps(15*time.Minute, -12, 0, 0, 0, 0, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := 32.0
+		if i == 0 {
+			v = 30.0
+		}
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	// The arrival must be a window of its own, and the hold that follows must
+	// span the rest of the plan.
+	var arrival, hold *victron.Slot
+	for i := range plan.Slots {
+		s := &plan.Slots[i]
+		if math.Abs(s.TargetSoc-100) > 1e-9 {
+			continue
+		}
+		if arrival == nil {
+			arrival = s
+			continue
+		}
+		hold = s
+		break
+	}
+	if arrival == nil || hold == nil {
+		t.Fatalf("want an arrival window and a hold window at 100%%, got %d slots: %+v", len(plan.Slots), plan.Slots)
+	}
+	if arrival.Duration != 15*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs (15m)", arrival.Duration)
+	}
+	// The optimiser planned two hours of zero-power steps; the first of them
+	// is spent climbing the last stretch, so the flat dwell is what is left.
+	if hold.Duration != 105*time.Minute {
+		t.Errorf("the hold lasts %s, want the 1h45m left after the arrival", hold.Duration)
+	}
+	if !hold.Start.Equal(arrival.End()) {
+		t.Errorf("the hold starts at %s, want it to follow the arrival at %s", hold.Start, arrival.End())
+	}
+}
+
+// TestSelfConsumeDoesNotDiscardAPlannedSoc pins that idle_strategy:
+// selfconsume cannot throw away a state of charge the optimiser asked for.
+// Upstream clears TargetSoc entirely for a SELFCONSUME window, so applying it
+// to a planned hold at the top would let the household load pull the battery
+// straight back down.
+func TestSelfConsumeDoesNotDiscardAPlannedSoc(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 99
+	opt.Policy.IdleStrategy = "selfconsume"
+	opt.Policy.ClampSoc = true
+
+	sch := steps(30*time.Minute, 0, 0)
+	for i := range sch.Steps {
+		v := 32.0
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	for i, s := range plan.Slots {
+		if s.Strategy != victron.StrategyTargetSoc {
+			t.Errorf("slot %d strategy = %q, want %q: the optimiser planned this state of charge",
+				i, s.Strategy, victron.StrategyTargetSoc)
+		}
+	}
+
+	// Without a planned SOC the option still does what it says.
+	plain, err := Build(steps(30*time.Minute, 0, 0), opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	for i, s := range plain.Slots {
+		if s.Strategy != victron.StrategySelfConsume {
+			t.Errorf("slot %d strategy = %q, want %q where the optimiser expressed no opinion",
+				i, s.Strategy, victron.StrategySelfConsume)
+		}
+	}
+}
+
+// TestADisagreeingCapacityIsReported covers the one thing the executor can do
+// about a battery capacity configured differently here than in the optimiser:
+// say so. Taking the optimiser's SOC in idle windows re-anchors the whole
+// projection, so a systematic disagreement becomes the target that is written.
+func TestADisagreeingCapacityIsReported(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 50
+	opt.Policy.ClampSoc = true
+
+	// The optimiser models a smaller pack: its "full" is 24 kWh, which this
+	// executor reads as 75% of the 32 kWh it was configured with.
+	sch := steps(30*time.Minute, 0, 0)
+	for i := range sch.Steps {
+		v := 24.0
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	found := false
+	for _, w := range plan.Warnings {
+		if strings.Contains(w, "battery_capacity_kwh") {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("hold end %s does not match the end of any written slot", plan.FullChargeHoldEnds)
+		t.Errorf("a 25%% disagreement was not reported: %v", plan.Warnings)
 	}
-}
 
-func TestHoldDoesNotSlideForward(t *testing.T) {
-	// Once the threshold has been reached, the hold ends at a fixed instant.
-	// Without that, every re-evaluation would grant another full hold and
-	// the battery would be held, possibly on grid power, well past the
-	// configured time.
-	opt := baseOptions()
-	opt.StartSoc = 100
-	holdUntil := testNow.Add(30 * time.Minute)
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow.Add(-2 * time.Hour),
-		HoldDuration: 2 * time.Hour,
-		HoldUntil:    holdUntil,
-		TargetSoc:    100,
-	}
-	plan, err := Build(steps(15*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), opt)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if !plan.FullChargeInjected {
-		t.Fatal("the running hold should still be injected")
-	}
-	if plan.FullChargeHoldEnds.After(holdUntil) {
-		t.Errorf("hold ends at %s, past the fixed end %s", plan.FullChargeHoldEnds, holdUntil)
-	}
-	for _, s := range plan.Steps {
-		if s.Intent == IntentFullCharge && !s.Start.Before(holdUntil) {
-			t.Errorf("step at %s is still holding after %s", s.Start, holdUntil)
+	// And it is reported instead of being followed: past the tolerance the
+	// measured projection is what the windows are written from, because only
+	// one of the two numbers came from the battery.
+	for i, s := range plan.Steps {
+		if s.SocEnd != 50 {
+			t.Errorf("step %d target soc = %.2f%%, want the measured 50%%: the optimiser's number is out of tolerance", i, s.SocEnd)
 		}
 	}
 }
 
-func TestAHoldTopsUpAfterADip(t *testing.T) {
-	// The threshold was reached on an earlier cycle and the pack has drifted
-	// since. Declaring it arrived would both stop the top-up and overstate
-	// the SOC every later step is projected from.
+// TestASlowDriftDoesNotAccumulateInsideOneHold pins that the hold tolerance is
+// measured from the start of the window and not per step. Steps that each move
+// the state of charge by less than the tolerance would otherwise merge without
+// limit, and a long enough run of them would be a real climb written as a hold.
+func TestASlowDriftDoesNotAccumulateInsideOneHold(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 98
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow.Add(-2 * time.Hour),
-		HoldDuration: 2 * time.Hour,
-		HoldUntil:    testNow.Add(30 * time.Minute),
-		TargetSoc:    100,
+	opt.StartSoc = 60
+	opt.Policy.ClampSoc = true
+
+	// Zero battery power throughout, but the optimiser's own state of charge
+	// creeps by 0.08% per step - under the tolerance individually, well over
+	// it after eight of them.
+	const perStep = 0.08
+	sch := steps(15*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := (60 + perStep*float64(i+1)) / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
 	}
-	plan, err := Build(steps(15*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0), opt)
+
+	plan, err := Build(sch, opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	first := plan.Steps[0]
-	if first.Intent != IntentFullCharge {
-		t.Fatalf("intent = %v, want the hold to still apply", first.Intent)
-	}
-	if first.BatteryKW >= 0 {
-		t.Errorf("battery = %.3f kW, want the hold to charge back to the target", first.BatteryKW)
-	}
-	if first.SocEnd > 100 {
-		t.Errorf("soc_end = %.2f%%, want it capped at the target", first.SocEnd)
+	for i, s := range plan.Slots {
+		// Find the step the window starts at, and compare it with the target
+		// the window is written with.
+		var start float64
+		for _, ps := range plan.Steps {
+			if !ps.Start.Before(s.Start) {
+				start = ps.SocStart
+				break
+			}
+		}
+		if got := math.Abs(s.TargetSoc - start); got > socHoldTolerance+1e-9 {
+			t.Errorf("slot %d ramps %.3f%% from %.3f%% to %.3f%%, more than the %.2f%% a hold may move",
+				i, got, start, s.TargetSoc, socHoldTolerance)
+		}
 	}
 }
 
-func TestTheHoldEndsAtItsInstantNotAtAStepBoundary(t *testing.T) {
-	// The deadline falls in the middle of a schedule step. Holding for the
-	// whole step would keep the battery at the target - on grid power, if the
-	// window allows it - past the configured hold.
+// TestATinyShortfallStillGetsItsOwnWindow is the boundary case of the hold
+// tolerance.
+//
+// The controller reaches TargetSoc at the end of a window, so a battery
+// entering a two-hour hold at 99.9% is walked to 100% across those two hours
+// and arrives as the window closes. It does not treat 99.9% as full, so the
+// dwell that balances the cells is zero. At the top of the range the hold has
+// to be exactly flat, however small the shortfall looks.
+func TestATinyShortfallStillGetsItsOwnWindow(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 100
-	holdUntil := testNow.Add(20 * time.Minute) // inside the second 15m step
-	opt.FullCharge = &FullChargeWindow{
-		Start:        testNow.Add(-2 * time.Hour),
-		HoldDuration: 2 * time.Hour,
-		HoldUntil:    holdUntil,
-		TargetSoc:    100,
+	opt.StartSoc = 99.9
+	opt.Policy.ClampSoc = true
+
+	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := opt.CapacityKWh // 100%
+		sch.Steps[i].PredictedSocKWh = &v
 	}
-	plan, err := Build(steps(15*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0), opt)
+
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(plan.Slots) < 2 {
+		t.Fatalf("the 0.1%% arrival was merged into the hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
+	}
+	if plan.Slots[0].Duration != 30*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[0].Duration)
+	}
+	if got := plan.Slots[1].Duration; got != 90*time.Minute {
+		t.Errorf("the hold lasts %s, want the 1h30m left after the arrival", got)
+	}
+	for i, s := range plan.Slots {
+		if math.Abs(s.TargetSoc-100) > 1e-9 {
+			t.Errorf("slot %d target = %.4f%%, want 100%%", i, s.TargetSoc)
+		}
+	}
+}
+
+// TestABelowTheTopASmallDriftStillMerges is the other side: the exact-hold rule
+// is confined to the top of the range, so ordinary idle windows do not
+// fragment the 48-slot budget over movements nothing depends on.
+func TestABelowTheTopASmallDriftStillMerges(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 60
+
+	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := (60.05 + 0.01*float64(i)) / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(plan.Slots) != 1 {
+		t.Errorf("a drift of a twentieth of a percent in mid range split into %d slots: %+v", len(plan.Slots), plan.Slots)
+	}
+}
+
+// TestAHoldBelowTheTopKeepsItsDwell pins that the rule does not depend on where
+// the optimiser chose to hold.
+//
+// Its care target is its own setting and need not be this executor's
+// battery.max_soc, or 100 at all: a pack whose reported SOC never reaches 100
+// is held at 99 instead. A shortfall of a twentieth of a percent entering that
+// hold is smaller than the drift tolerance, and if it were absorbed the
+// controller would spend the whole window climbing to 99 and dwell for none
+// of it.
+func TestAHoldBelowTheTopKeepsItsDwell(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 98.95
+	opt.Battery.MaxSoc = 100 // the executor's ceiling, well above the hold
+	opt.Policy.ClampSoc = true
+
+	// The optimiser holds at 99%, not at the top of the range.
+	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := 99.0 / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(plan.Slots) < 2 {
+		t.Fatalf("the 0.05%% arrival was absorbed into the hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
+	}
+	if plan.Slots[0].Duration != 30*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[0].Duration)
+	}
+	if got := plan.Slots[1].Duration; got != 90*time.Minute {
+		t.Errorf("the hold lasts %s, want the 1h30m left after the arrival", got)
+	}
+	for i, s := range plan.Slots {
+		if math.Abs(s.TargetSoc-99) > 1e-9 {
+			t.Errorf("slot %d target = %.4f%%, want the 99%% the optimiser planned", i, s.TargetSoc)
+		}
+	}
+}
+
+// TestADriftingCareHoldStillKeepsItsDwell is the case flatness alone cannot
+// see.
+//
+// The optimiser constrains a care hold as "at or above the target", not as
+// equality, so a small surplus can keep trickling into the battery all the way
+// through it. Every step then moves a little, none is flat, and the whole
+// window - arrival included - is inside the drift tolerance. Merged, the
+// controller would ramp from below the target and cross it partway through,
+// losing that much of the dwell. The optimiser says outright which steps it
+// held, and that is what separates them.
+func TestADriftingCareHoldStillKeepsItsDwell(t *testing.T) {
+	const target = 99.0
+	opt := baseOptions()
+	opt.StartSoc = 98.97
+	opt.Policy.ClampSoc = true
+
+	// Sub-deadband power throughout, so every step is idle, and a predicted
+	// SOC that arrives at the target and then creeps past it.
+	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01)
+	targetKWh := target / 100 * opt.CapacityKWh
+	for i := range sch.Steps {
+		pct := target + 0.01*float64(i)
+		v := pct / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+		// Every step is inside the hold the optimiser enforced, the first one
+		// being the step it arrives on.
+		kwh := targetKWh
+		sch.Steps[i].CareTargetKWh = &kwh
+	}
+
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(plan.Slots) < 2 {
+		t.Fatalf("the arrival was absorbed into the drifting hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
+	}
+	if plan.Slots[0].Duration != 15*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs to the target", plan.Slots[0].Duration)
+	}
+	// Every window after the arrival must already start at or above the
+	// target, so the controller never spends one of them climbing to it.
+	for i, s := range plan.Slots[1:] {
+		var start float64
+		for _, ps := range plan.Steps {
+			if !ps.Start.Before(s.Start) {
+				start = ps.SocStart
+				break
+			}
+		}
+		if start < target-1e-9 {
+			t.Errorf("slot %d starts at %.4f%%, below the %.1f%% the optimiser held", i+1, start, target)
+		}
+	}
+}
+
+// TestNoCareMetadataFallsBackToFlatness pins that a payload whose battery-care
+// policy is off or not due - where every step carries no care target at all -
+// still gets the ordinary treatment rather than an empty hold.
+func TestNoCareMetadataFallsBackToFlatness(t *testing.T) {
+	opt := baseOptions()
+	opt.StartSoc = 99.9
+	opt.Policy.ClampSoc = true
+
+	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	for i := range sch.Steps {
+		v := opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	plan, err := Build(sch, opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
 	for _, s := range plan.Steps {
-		if s.Intent == IntentFullCharge && s.End().After(holdUntil) {
-			t.Errorf("a hold step runs %s..%s, past the deadline %s", s.Start, s.End(), holdUntil)
+		if s.CareDwell {
+			t.Error("a step was marked as a care dwell although the payload declares no hold")
 		}
 	}
-	var holdEnd time.Time
-	for _, s := range plan.Steps {
-		if s.Intent == IntentFullCharge && s.End().After(holdEnd) {
-			holdEnd = s.End()
-		}
+	if len(plan.Slots) < 2 {
+		t.Errorf("the flatness rule stopped separating the arrival: %+v", plan.Slots)
 	}
-	if !holdEnd.Equal(holdUntil) {
-		t.Errorf("the hold ends at %s, want exactly %s", holdEnd, holdUntil)
+}
+
+// TestAZeroLengthTouchKeepsItsBoundary covers the hold that has no dwell.
+//
+// Upstream calls it a touch: the target must be reached by the end of one
+// particular step and nothing is held afterwards. There is no dwell to mark,
+// so the constrained step has to keep its own window - merged into the next
+// one, the controller would ramp across both and reach the target somewhere in
+// the middle of the second instead of at the end of the first.
+func TestAZeroLengthTouchKeepsItsBoundary(t *testing.T) {
+	const target = 99.0
+	opt := baseOptions()
+	opt.StartSoc = 98.97
+	opt.Policy.ClampSoc = true
+
+	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01)
+	targetKWh := target / 100 * opt.CapacityKWh
+	for i := range sch.Steps {
+		pct := target + 0.01*float64(i)
+		v := pct / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
 	}
-	if !plan.FullChargeHoldEnds.Equal(holdUntil) {
-		t.Errorf("recorded hold end = %s, want %s", plan.FullChargeHoldEnds, holdUntil)
+	// enforced_step 0 with enforced_hold_steps 0: only the first step is
+	// constrained.
+	sch.Steps[0].CareTargetKWh = &targetKWh
+
+	plan, err := Build(sch, opt)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if plan.Slots[0].Duration != 15*time.Minute {
+		t.Fatalf("the touch was merged with what follows: first slot lasts %s, %+v",
+			plan.Slots[0].Duration, plan.Slots)
+	}
+	if plan.Slots[0].TargetSoc < target-1e-9 {
+		t.Errorf("the touch window targets %.4f%%, below the %.1f%% it was constrained to",
+			plan.Slots[0].TargetSoc, target)
 	}
 }

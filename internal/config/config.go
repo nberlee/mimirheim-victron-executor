@@ -7,6 +7,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -50,11 +51,7 @@ type MQTT struct {
 	// StatusTopic carries the retained solve status. It is only used to log
 	// that the optimiser reported a failed solve; it never feeds the
 	// schedule.
-	StatusTopic string `yaml:"status_topic"`
-	// PricesTopic carries the price forecast. Only needed for the
-	// cheapest-window full-charge search.
-	PricesTopic string `yaml:"prices_topic"`
-
+	StatusTopic    string   `yaml:"status_topic"`
 	QoS            byte     `yaml:"qos"`
 	KeepAlive      Duration `yaml:"keep_alive"`
 	ConnectTimeout Duration `yaml:"connect_timeout"`
@@ -163,7 +160,7 @@ const (
 	FallbackLeaveMode FallbackAction = "leave_mode"
 )
 
-// Policy holds the household and battery-care rules.
+// Policy holds the household rules.
 type Policy struct {
 	// StaleAfter is the maximum age of a solve before its schedule is
 	// distrusted.
@@ -199,31 +196,6 @@ type Policy struct {
 	// ReevaluateInterval is how often the executor re-checks freshness and
 	// re-applies the current plan.
 	ReevaluateInterval Duration `yaml:"reevaluate_interval"`
-
-	FullCharge FullCharge `yaml:"full_charge"`
-}
-
-// FullCharge is the periodic full-charge (BMS calibration) policy.
-//
-// It exists because BatteryLife may be disabled on this system, in which case
-// nothing else in the stack will ever take the battery to 100%.
-type FullCharge struct {
-	Enabled bool `yaml:"enabled"`
-	// Interval is how long after a successful full charge the next one is due.
-	Interval Duration `yaml:"interval"`
-	// HoldDuration is how long the battery is held at the target SOC.
-	HoldDuration Duration `yaml:"hold_duration"`
-	// SuccessSoc is the measured SOC that counts as a completed full charge.
-	SuccessSoc float64 `yaml:"success_soc"`
-	// TargetSoc is the SOC written into the injected windows.
-	TargetSoc float64 `yaml:"target_soc"`
-	// AllowGridCharge permits charging from the grid during the full charge.
-	AllowGridCharge bool `yaml:"allow_grid_charge"`
-	// PreferCheapestWindow searches the horizon for the cheapest suitable
-	// window instead of starting immediately. Needs prices.
-	PreferCheapestWindow bool `yaml:"prefer_cheapest_window"`
-	// MaxDelayAfterDue bounds that search.
-	MaxDelayAfterDue Duration `yaml:"max_delay_after_due"`
 }
 
 // State configures the state file.
@@ -255,7 +227,6 @@ func Default() Config {
 			ClientID:       "mimirheim-victron-executor",
 			ScheduleTopic:  "mimir/strategy/schedule",
 			StatusTopic:    "mimir/status/last_solve",
-			PricesTopic:    "",
 			QoS:            1,
 			KeepAlive:      Duration(30 * time.Second),
 			ConnectTimeout: Duration(10 * time.Second),
@@ -297,16 +268,6 @@ func Default() Config {
 			ClampSoc:               false,
 			SocTolerancePct:        2.0,
 			ReevaluateInterval:     Duration(time.Minute),
-			FullCharge: FullCharge{
-				Enabled:              true,
-				Interval:             Duration(336 * time.Hour),
-				HoldDuration:         Duration(2 * time.Hour),
-				SuccessSoc:           98,
-				TargetSoc:            100,
-				AllowGridCharge:      true,
-				PreferCheapestWindow: true,
-				MaxDelayAfterDue:     Duration(24 * time.Hour),
-			},
 		},
 		State:   State{Path: "/data/mimirheim-victron-executor/state.json"},
 		HTTP:    HTTP{Listen: "127.0.0.1:8097", Enabled: true},
@@ -328,10 +289,11 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Parse decodes and validates a configuration document.
+// Parse decodes and validates a configuration document. Unknown settings are
+// refused, because a typo in a safety limit must not be silently ignored.
 func Parse(data []byte) (Config, error) {
 	cfg := Default()
-	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && err.Error() != "EOF" {
 		return Config{}, fmt.Errorf("parse yaml: %w", err)
@@ -371,20 +333,18 @@ func (c *Config) Validate() error {
 	// them: NaN compares false against everything, so a tolerance of NaN
 	// turns its check into a no-op.
 	for name, v := range map[string]float64{
-		"victron.battery_capacity_kwh":   c.Victron.BatteryCapacityKWh,
-		"victron.system_efficiency":      c.Victron.SystemEfficiency,
-		"battery.min_soc":                c.Battery.MinSoc,
-		"battery.max_soc":                c.Battery.MaxSoc,
-		"battery.reserve_soc":            c.Battery.ReserveSoc,
-		"battery.max_charge_kw":          c.Battery.MaxChargeKW,
-		"battery.max_discharge_kw":       c.Battery.MaxDischargeKW,
-		"battery.charge_efficiency":      c.Battery.ChargeEfficiency,
-		"battery.discharge_efficiency":   c.Battery.DischargeEfficiency,
-		"battery.power_tolerance_kw":     c.Battery.PowerToleranceKW,
-		"policy.idle_threshold_kw":       c.Policy.IdleThresholdKW,
-		"policy.soc_tolerance_pct":       c.Policy.SocTolerancePct,
-		"policy.full_charge.success_soc": c.Policy.FullCharge.SuccessSoc,
-		"policy.full_charge.target_soc":  c.Policy.FullCharge.TargetSoc,
+		"victron.battery_capacity_kwh": c.Victron.BatteryCapacityKWh,
+		"victron.system_efficiency":    c.Victron.SystemEfficiency,
+		"battery.min_soc":              c.Battery.MinSoc,
+		"battery.max_soc":              c.Battery.MaxSoc,
+		"battery.reserve_soc":          c.Battery.ReserveSoc,
+		"battery.max_charge_kw":        c.Battery.MaxChargeKW,
+		"battery.max_discharge_kw":     c.Battery.MaxDischargeKW,
+		"battery.charge_efficiency":    c.Battery.ChargeEfficiency,
+		"battery.discharge_efficiency": c.Battery.DischargeEfficiency,
+		"battery.power_tolerance_kw":   c.Battery.PowerToleranceKW,
+		"policy.idle_threshold_kw":     c.Policy.IdleThresholdKW,
+		"policy.soc_tolerance_pct":     c.Policy.SocTolerancePct,
 	} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			add("%s must be a finite number", name)
@@ -523,36 +483,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Policy.MinScheduleHorizon.D() > 48*time.Hour {
 		add("policy.min_schedule_horizon must not exceed 48h")
-	}
-
-	// Full charge.
-	fc := c.Policy.FullCharge
-	if fc.Enabled {
-		if fc.Interval.D() <= 0 {
-			add("policy.full_charge.interval must be positive")
-		}
-		if fc.HoldDuration.D() <= 0 {
-			add("policy.full_charge.hold_duration must be positive")
-		}
-		if fc.TargetSoc <= 0 || fc.TargetSoc > 100 {
-			add("policy.full_charge.target_soc must be in (0, 100]")
-		}
-		if fc.SuccessSoc <= 0 || fc.SuccessSoc > 100 {
-			add("policy.full_charge.success_soc must be in (0, 100]")
-		}
-		if fc.SuccessSoc > fc.TargetSoc {
-			add("policy.full_charge.success_soc (%.1f) must not exceed target_soc (%.1f)", fc.SuccessSoc, fc.TargetSoc)
-		}
-		if fc.TargetSoc > c.Battery.MaxSoc {
-			add("policy.full_charge.target_soc (%.1f) exceeds battery.max_soc (%.1f)", fc.TargetSoc, c.Battery.MaxSoc)
-		}
-		if fc.MaxDelayAfterDue.D() < 0 {
-			add("policy.full_charge.max_delay_after_due must not be negative")
-		}
-		// policy.full_charge.prefer_cheapest_window without mqtt.prices_topic
-		// is not fatal: the policy falls back to "as soon as possible" and
-		// says so in the logs. Mimirheim's schedule payload carries no
-		// prices, so without that topic there is nothing to compare.
 	}
 
 	// State and HTTP.

@@ -47,9 +47,7 @@ func TestParseMinimal(t *testing.T) {
 func TestParseDurations(t *testing.T) {
 	cfg, err := Parse(doc(mqttOK, victronOK, batteryOK, stateOK, `policy:
   stale_after: "30m"
-  full_charge:
-    interval: "336h"
-    hold_duration: "90m"
+  reevaluate_interval: "90s"
 `))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -57,11 +55,8 @@ func TestParseDurations(t *testing.T) {
 	if cfg.Policy.StaleAfter.D() != 30*time.Minute {
 		t.Errorf("stale after = %s", cfg.Policy.StaleAfter)
 	}
-	if cfg.Policy.FullCharge.Interval.D() != 336*time.Hour {
-		t.Errorf("interval = %s", cfg.Policy.FullCharge.Interval)
-	}
-	if cfg.Policy.FullCharge.HoldDuration.D() != 90*time.Minute {
-		t.Errorf("hold = %s", cfg.Policy.FullCharge.HoldDuration)
+	if cfg.Policy.ReevaluateInterval.D() != 90*time.Second {
+		t.Errorf("reevaluate interval = %s", cfg.Policy.ReevaluateInterval)
 	}
 }
 
@@ -155,11 +150,6 @@ func TestValidationErrors(t *testing.T) {
 			name: "unknown sign convention",
 			yaml: doc(mqttOK, victronOK, batteryOK, stateOK, "mimirheim:\n  sign_convention: \"sideways\"\n"),
 			want: "mimirheim.sign_convention",
-		},
-		{
-			name: "success soc above target",
-			yaml: doc(mqttOK, victronOK, batteryOK, stateOK, "policy:\n  full_charge:\n    success_soc: 100.0\n    target_soc: 90.0\n"),
-			want: "policy.full_charge.success_soc",
 		},
 		{
 			name: "relative state path",

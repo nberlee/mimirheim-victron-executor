@@ -63,6 +63,16 @@ type Step struct {
 	NonBatteryNetKW float64
 	// HasDeviceBreakdown reports whether NonBatteryNetKW could be computed.
 	HasDeviceBreakdown bool
+	// CareTargetKWh is set on the steps the optimiser's battery-care policy
+	// held the state of charge over, to the target it held it at. It is nil
+	// everywhere else, including on every step when the policy is off or was
+	// not due.
+	//
+	// It exists because a hold cannot be recognised from the power: the
+	// optimiser constrains it as "at or above the target", so a small surplus
+	// can keep trickling in while the battery is being held, and the steps
+	// look like any other stretch of near-zero power.
+	CareTargetKWh *float64
 }
 
 // BatteryExportKW returns how much of the grid export in this step can only
@@ -181,20 +191,6 @@ func (s Schedule) FirstStart() time.Time {
 		return time.Time{}
 	}
 	return s.Steps[0].Start
-}
-
-// HasPrices reports whether every step carries an import price, which is what
-// the cheapest-window search of the full-charge policy needs.
-func (s Schedule) HasPrices() bool {
-	if len(s.Steps) == 0 {
-		return false
-	}
-	for _, st := range s.Steps {
-		if st.PriceImport == nil {
-			return false
-		}
-	}
-	return true
 }
 
 // Age returns how long ago the schedule was solved.

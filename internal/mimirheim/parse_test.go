@@ -55,8 +55,8 @@ func TestParseGenericFormat(t *testing.T) {
 	if sch.Steps[0].Duration != 15*time.Minute {
 		t.Errorf("duration = %s, want 15m", sch.Steps[0].Duration)
 	}
-	if !sch.HasPrices() {
-		t.Error("both steps carry an import price")
+	if sch.Steps[0].PriceImport == nil || *sch.Steps[0].PriceImport != 0.12 {
+		t.Errorf("step 0 price = %v, want 0.12", sch.Steps[0].PriceImport)
 	}
 	if got, want := sch.Horizon(), mustTime(t, "2026-09-07T10:30:00Z"); !got.Equal(want) {
 		t.Errorf("horizon = %s, want %s", got, want)
@@ -338,5 +338,202 @@ func TestMixedTimestampsAreRejected(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no timestamp") {
 		t.Errorf("error %q should say which step is missing its timestamp", err)
+	}
+}
+
+// TestBatteryCareHoldIsMarked pins that the executor reads the optimiser's own
+// statement of which steps it held the battery at the care target. It cannot
+// infer that from the power, because the hold is constrained as "at or above
+// the target" and the state of charge may keep creeping up inside it.
+func TestBatteryCareHoldIsMarked(t *testing.T) {
+	payload := `{
+	  "solve_time_utc": "2026-09-07T11:45:00Z",
+	  "solve_status": "optimal",
+	  "battery_care": {
+	    "home_battery": {
+	      "enforced_target_kwh": 31.68,
+	      "enforced_step": 1,
+	      "enforced_hold_steps": 2
+	    }
+	  },
+	  "schedule": [
+	    {"ts":"2026-09-07T12:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":-5.0,"type":"battery","soc_kwh":30.0}}},
+	    {"ts":"2026-09-07T12:15:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":-1.0,"type":"battery","soc_kwh":31.68}}},
+	    {"ts":"2026-09-07T12:30:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+	    {"ts":"2026-09-07T12:45:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+	    {"ts":"2026-09-07T13:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":2.0,"type":"battery","soc_kwh":31.0}}}
+	  ]
+	}`
+	sch, err := Parse([]byte(payload), ParseOptions{BatteryDevice: "home_battery"})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	// enforced_step 1 through enforced_step + enforced_hold_steps = 3.
+	want := []bool{false, true, true, true, false}
+	for i, w := range want {
+		got := sch.Steps[i].CareTargetKWh != nil
+		if got != w {
+			t.Errorf("step %d care hold = %t, want %t", i, got, w)
+		}
+		if got && *sch.Steps[i].CareTargetKWh != 31.68 {
+			t.Errorf("step %d care target = %v, want 31.68", i, *sch.Steps[i].CareTargetKWh)
+		}
+	}
+}
+
+// TestBatteryCareIsIgnoredWhenNothingWasImposed covers the payloads where the
+// policy is off, not due, or its probe settled nothing: enforced_target_kwh is
+// null and no step may be treated as held.
+func TestBatteryCareIsIgnoredWhenNothingWasImposed(t *testing.T) {
+	for _, care := range []string{
+		`{"home_battery":{"enforced_target_kwh":null,"enforced_step":null,"enforced_hold_steps":null}}`,
+		`{"home_battery":{"enforced_target_kwh":31.68,"enforced_step":null}}`,
+		`{"other_battery":{"enforced_target_kwh":31.68,"enforced_step":0,"enforced_hold_steps":2}}`,
+		`{"home_battery":{"enforced_target_kwh":31.68,"enforced_step":99,"enforced_hold_steps":2}}`,
+		`{}`,
+	} {
+		payload := `{
+		  "solve_time_utc": "2026-09-07T11:45:00Z",
+		  "solve_status": "optimal",
+		  "battery_care": ` + care + `,
+		  "schedule": [
+		    {"ts":"2026-09-07T12:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+		    {"ts":"2026-09-07T12:15:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}}
+		  ]
+		}`
+		sch, err := Parse([]byte(payload), ParseOptions{BatteryDevice: "home_battery"})
+		if err != nil {
+			t.Fatalf("parse %s: %v", care, err)
+		}
+		for i, st := range sch.Steps {
+			if st.CareTargetKWh != nil {
+				t.Errorf("%s: step %d was marked as held", care, i)
+			}
+		}
+	}
+}
+
+// TestBatteryCareFollowsTheHorizonStepNotTheArrayOrder pins that the care mark
+// is matched against the horizon step the payload names. Upstream documents
+// enforced_step as a horizon step rather than a list offset, and this parser
+// sorts the steps by start time, so a payload whose array order ever differed
+// from its step order would otherwise mark the wrong one.
+func TestBatteryCareFollowsTheHorizonStepNotTheArrayOrder(t *testing.T) {
+	payload := `{
+	  "solve_time_utc": "2026-09-07T11:45:00Z",
+	  "solve_status": "optimal",
+	  "battery_care": {
+	    "home_battery": {"enforced_target_kwh": 31.68, "enforced_step": 1, "enforced_hold_steps": 0}
+	  },
+	  "schedule": [
+	    {"t":1,"ts":"2026-09-07T12:15:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+	    {"t":0,"ts":"2026-09-07T12:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":-1.0,"type":"battery","soc_kwh":30.0}}},
+	    {"t":2,"ts":"2026-09-07T12:30:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}}
+	  ]
+	}`
+	sch, err := Parse([]byte(payload), ParseOptions{BatteryDevice: "home_battery"})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	// Sorted by start time, so index 1 is the 12:15 step, which is t=1.
+	for i, want := range []bool{false, true, false} {
+		if got := sch.Steps[i].CareTargetKWh != nil; got != want {
+			t.Errorf("step %d (%s) care hold = %t, want %t",
+				i, sch.Steps[i].Start.Format("15:04"), got, want)
+		}
+	}
+}
+
+// TestBatteryCareIsNotGuessedOnAnAmbiguousPayload covers a payload that names
+// the horizon step on some entries and not on others, and whose array is also
+// out of order.
+//
+// There is then no key that reads it: the named entries say one thing and the
+// position of the unnamed ones says nothing at all. Marking by position would
+// put the constraint on a step the optimiser never held and leave the one it
+// did hold bare, so nothing is marked and the ordinary flatness rule governs.
+func TestBatteryCareIsNotGuessedOnAnAmbiguousPayload(t *testing.T) {
+	// Array order 12:15 (unnamed, really step 1), 12:00 (t=0), 12:30 (t=2).
+	// enforced_step is 1, so keying by position would mark the 12:00 step.
+	payload := `{
+	  "solve_time_utc": "2026-09-07T11:45:00Z",
+	  "solve_status": "optimal",
+	  "battery_care": {
+	    "home_battery": {"enforced_target_kwh": 31.68, "enforced_step": 1, "enforced_hold_steps": 0}
+	  },
+	  "schedule": [
+	    {"ts":"2026-09-07T12:15:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+	    {"t":0,"ts":"2026-09-07T12:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":-1.0,"type":"battery","soc_kwh":30.0}}},
+	    {"t":2,"ts":"2026-09-07T12:30:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}}
+	  ]
+	}`
+	sch, err := Parse([]byte(payload), ParseOptions{BatteryDevice: "home_battery"})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for i, st := range sch.Steps {
+		if st.CareTargetKWh != nil {
+			t.Errorf("step %d (%s) was marked from a payload that cannot be read",
+				i, st.Start.Format("15:04"))
+		}
+	}
+}
+
+// TestBatteryCareOnAPayloadThatNamesNoStep pins the other readable shape: with
+// no step naming its horizon index, the position in the array is all there is
+// and is the natural reading of it.
+func TestBatteryCareOnAPayloadThatNamesNoStep(t *testing.T) {
+	payload := `{
+	  "solve_time_utc": "2026-09-07T11:45:00Z",
+	  "solve_status": "optimal",
+	  "battery_care": {
+	    "home_battery": {"enforced_target_kwh": 31.68, "enforced_step": 1, "enforced_hold_steps": 0}
+	  },
+	  "schedule": [
+	    {"ts":"2026-09-07T12:00:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":-1.0,"type":"battery","soc_kwh":30.0}}},
+	    {"ts":"2026-09-07T12:15:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}},
+	    {"ts":"2026-09-07T12:30:00Z","duration_seconds":900,"devices":{"home_battery":{"kw":0.0,"type":"battery","soc_kwh":31.68}}}
+	  ]
+	}`
+	sch, err := Parse([]byte(payload), ParseOptions{BatteryDevice: "home_battery"})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for i, want := range []bool{false, true, false} {
+		if got := sch.Steps[i].CareTargetKWh != nil; got != want {
+			t.Errorf("step %d care hold = %t, want %t", i, got, want)
+		}
+	}
+}
+
+// TestHorizonIndicesRefusesAMixedPayload is the unit-level statement of the
+// same rule: named throughout is read by name, unnamed throughout by position,
+// and anything in between is not read at all.
+func TestHorizonIndicesRefusesAMixedPayload(t *testing.T) {
+	named := []rawStep{{T: []byte("3")}, {T: []byte("4")}, {T: []byte("5")}}
+	got, ok := horizonIndices(named)
+	if !ok {
+		t.Error("a payload that names every step must be keyed by name")
+	}
+	for i, want := range []int{3, 4, 5} {
+		if got[i] != want {
+			t.Errorf("index %d = %d, want %d", i, got[i], want)
+		}
+	}
+
+	unnamed := []rawStep{{}, {}, {}}
+	got, ok = horizonIndices(unnamed)
+	if !ok {
+		t.Error("a payload that names no step is read by position")
+	}
+	for i, want := range []int{0, 1, 2} {
+		if got[i] != want {
+			t.Errorf("index %d = %d, want the array position %d", i, got[i], want)
+		}
+	}
+
+	mixed := []rawStep{{T: []byte("3")}, {}, {T: []byte("5")}}
+	if _, ok := horizonIndices(mixed); ok {
+		t.Error("a payload that names only some steps cannot be read at all")
 	}
 }

@@ -13,7 +13,6 @@
                                                             │
                                                             ▼
                                               internal/policy      is this schedule trustworthy?
-                                                            │      is a full charge due, and where?
                                                             ▼
                                               internal/scheduler   SOC projection, window mapping, slot packing
                                                             │
@@ -37,7 +36,7 @@ Throughout this document "the controller" means the stock Victron process that e
 | `internal/logging` | the structured logger (`log/slog`). |
 | `internal/mqttclient` | subscribe, reconnect, hand messages over with their retain flag and arrival time. |
 | `internal/mimirheim` | parse the schedule and the companion topics into one canonical model. |
-| `internal/policy` | validation rules and the periodic full-charge decision. Writes nothing. |
+| `internal/policy` | validation rules. Writes nothing. |
 | `internal/scheduler` | kW plan to target-SOC windows, window semantics, packing into 48 slots. Pure. |
 | `internal/victron` | Victron constants, the slot model, the `Bus` interface and its three implementations. |
 | `internal/state` | the JSON state file, written atomically. |
@@ -102,10 +101,17 @@ Per step, with `h` the duration in hours:
 ```
 charging    (battery_kw < 0):  soc += -battery_kw * h * charge_efficiency    / capacity_kwh * 100
 discharging (battery_kw > 0):  soc -=  battery_kw * h / discharge_efficiency / capacity_kwh * 100
-idle        (|battery_kw| <= policy.idle_threshold_kw): soc unchanged
+idle        (|battery_kw| <= policy.idle_threshold_kw): the optimiser's own soc_kwh
+                                                       for the step, or the running
+                                                       projection when it published
+                                                       none or the two disagree
 ```
 
 The efficiency sits on the side where the loss happens: charging puts less into the cells than it takes from the AC side, discharging takes more out of the cells than it delivers. The deadband is applied before the integration, so optimiser noise does not make the target of an idle window drift.
+
+Idle windows are the exception that takes its target from the optimiser rather than from the projection. An idle window is where the optimiser parks the battery on purpose, and the point of parking it is the SOC it sits at: a planned hold for cell balancing usually arrives as this shape, though it is constrained upstream as "at or above the target" rather than exactly, so a trickle can keep flowing through it. Carrying the projection's running SOC into those targets would carry every accumulated efficiency error with it, so a hold the optimiser meant for 100% could be written as 97% and never balance the pack. Charging and discharging steps still go through the conversion above, which keeps them inside the SOC window this executor enforces.
+
+That only holds while the two models agree. Taking the optimiser's number re-anchors the projection from there on, and only one of the two numbers was measured, so the swap happens only when they are within `policy.soc_tolerance_pct` of each other, capped at 5 points. The cap matters because that setting may be configured as high as 50, which is reasonable slack for accepting a schedule and absurd for re-anchoring a target on: at 50 a stale prediction of 100% would be adopted over a measured 50%, and a window planning no battery power at all would charge the pack. Beyond the limit the measured projection wins and the plan carries a warning naming the largest disagreement: a prediction that far out is a stale or wrongly scaled model - most often `victron.battery_capacity_kwh` set to something other than the capacity the optimiser uses - and the battery must not be sent to chase it.
 
 The step that contains `now` is only counted for the part that is still ahead. Its window keeps its original start (the controller accepts a window that started in the past) but its target SOC is computed from the measured SOC now.
 
@@ -124,9 +130,11 @@ The controller decides what to do with excess and missing energy from the strate
 
 `TARGETSOC` is therefore the faithful execution of a plan that already decided how much the battery should do: deviations go to the grid instead of silently changing the battery trajectory. It is what every window uses, except idle windows when `policy.idle_strategy: selfconsume` is chosen, which lets the battery follow the house and ignore the target.
 
+That exception is narrower than it looks. The controller clears `TargetSoc` outright for a `SELFCONSUME` window, so applying it to a window where the optimiser deliberately parked the battery at a particular SOC would throw that instruction away - a planned hold at the top would be discharged into the household load, and the cells would never balance. So `selfconsume` is used only for idle windows the optimiser published no SOC for. Where it published one, that is an instruction and `TARGETSOC` executes it. Mimirheim publishes one for every step, so against its schedules the setting has no effect at all; the executor logs that at startup rather than leaving it looking active.
+
 Two restriction bits are household policy, so they are applied to every window regardless of intent:
 
-- `policy.allow_grid_charge: false` sets `GRID2BAT` (no grid-to-battery) everywhere except inside a full-charge window that is allowed to use the grid.
+- `policy.allow_grid_charge: false` sets `GRID2BAT` (no grid-to-battery) everywhere.
 - `policy.allow_battery_export: false` sets `BAT2GRID` (no battery-to-grid) everywhere.
 
 `AllowGridFeedIn` follows the schedule's own export intent: it is true when the step exports, and otherwise `policy.default_allow_grid_feed_in`. This deviates from a literal "discharging for the household means no feed-in": on a PV system the same window usually exports solar surplus, and denying feed-in would make the controller curtail the array. The battery is kept out of the grid by the restriction bit, which is the part the policy actually cares about. `Flags` is always 0.
@@ -136,6 +144,14 @@ Two restriction bits are household policy, so they are applied to every window r
 `venus-dynamicess` registers 48 windows (`constants.py`, `NUM_SCHEDULES`). A Mimirheim horizon is dynamic and often longer than that in 15-minute steps, so neighbouring steps are merged when their window parameters are identical **and** their battery power is nearly the same (`battery.power_tolerance_kw / 2`).
 
 The equal-power condition matters: the controller ramps towards `TargetSoc` linearly across a window, so merging steps of equal power reproduces the plan exactly, while merging steps of different power would flatten the trajectory and move energy into the wrong price interval.
+
+The same ramp is why a step with no battery power that *changes* the SOC is not merged with one that holds it. Both look identical otherwise, but folding the step that climbs to a target into the hold that follows would stretch that climb across the whole merged window: a battery entering a two-hour hold at 98% would be walked up to 100% over those two hours and arrive exactly as the window ends. Dwelling at the top is the only thing that balances the cells, so that dwell would be zero. Kept apart, the arrival gets its own short window and the hold that follows is flat.
+
+The rule is about flatness, not about where the hold sits. A window whose steps hold the SOC exactly - which is what the optimiser plans when it parks the battery somewhere - never merges with one that moves, however small the movement. A drifting window may absorb up to 0.1%, measured from the start of the window so a slow drift cannot accumulate across a long one; splitting on less would spend slots out of the 48 on differences nothing depends on.
+
+Keying it on flatness is what makes it independent of the target. The optimiser's care target is its own setting: it need not be `battery.max_soc`, or 100 at all - a pack whose reported SOC never reaches 100 is held at 99 instead. Since the controller reaches `TargetSoc` only at the end of a window, a hold entered even a twentieth of a percent low would spend its whole length climbing and dwell for none of it, wherever that hold sits.
+
+Flatness is not enough for the optimiser's periodic full charge, though, because it constrains that hold as *at or above* the target rather than as equality: a small surplus can keep trickling in throughout, and then no step is flat and the arrival has nothing to distinguish it. For that one case the executor does not infer anything - `battery_care` in the payload names the step the target was pinned to and how many intervals were held after it, and the steps the battery enters already at or above the target are the dwell. Being inside that constrained range is part of the window shape on its own, which is what a hold of zero length needs: upstream calls that a touch, the target simply has to be reached by the end of one particular step, and there is no dwell to mark. The steps are matched on the horizon step the payload names rather than on their position in the array, because they are sorted by start time here and upstream documents the field as a horizon step. That key is chosen for the whole payload at once. There are two readable shapes: every step named, read by name, and no step named, where the array position is all there is. A payload that names only some is ambiguous - it may have been reordered too, and then the position of the unnamed entries means nothing - so it gets no marks at all and the flatness rule governs, which is what the executor did before it read the field. A payload whose policy is off or was not due carries none of this, and the flatness rule governs as before.
 
 If more windows remain than slots, the tail is dropped and a warning is logged. The near future is what matters, and the executor re-applies on the next cycle, by which time the dropped part has moved closer and fits.
 
@@ -188,12 +204,11 @@ Each cycle:
 3. Assemble the schedule from the cached payloads and the allowed time anchors.
 4. Validate it (`internal/policy`), and refuse a solve that already failed part way through a write.
 5. Read the starting SOC.
-6. Decide on the full charge and keep its state machine in the state file.
-7. Convert to slots (`internal/scheduler`).
-8. Commit the state file, including the write-in-flight marker. Nothing reaches the GX before this succeeds.
-9. Write, verify, set mode 4 (`internal/victron`).
-10. Record the result, which is what clears the markers, and log one line with everything needed to audit the decision later.
+6. Convert to slots (`internal/scheduler`).
+7. Commit the state file, including the write-in-flight marker. Nothing reaches the GX before this succeeds.
+8. Write, verify, set mode 4 (`internal/victron`).
+9. Record the result, which is what clears the markers, and log one line with everything needed to audit the decision later.
 
-Any failure in steps 3 to 8 goes to the fail-safe path described in [SAFETY.md](SAFETY.md).
+Any failure in steps 3 to 7 goes to the fail-safe path described in [SAFETY.md](SAFETY.md).
 
-Steps 2, 8 and 10 are the recovery model. Two durable markers carry what a fresh process cannot remember: `write_in_flight_utc`, meaning the GX may hold something no record describes, and `partially_written_solve_utc`, meaning this particular solve already changed part of the GX and must not be sent again until the optimiser publishes a new one. Everything else about failure handling follows from those two.
+Steps 2, 7 and 9 are the recovery model. Two durable markers carry what a fresh process cannot remember: `write_in_flight_utc`, meaning the GX may hold something no record describes, and `partially_written_solve_utc`, meaning this particular solve already changed part of the GX and must not be sent again until the optimiser publishes a new one. Everything else about failure handling follows from those two.

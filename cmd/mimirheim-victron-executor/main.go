@@ -38,8 +38,8 @@ const usage = `mimirheim-victron-executor - bridge Mimirheim MQTT schedules to V
 Usage:
   mimirheim-victron-executor run             --config <file>
   mimirheim-victron-executor validate-config --config <file>
-  mimirheim-victron-executor print-plan      --config <file> --schedule-file <file> [--soc <percent>] [--now <rfc3339>] [--skip-full-charge]
-  mimirheim-victron-executor dry-run         --config <file> --schedule-file <file> [--soc <percent>] [--now <rfc3339>] [--skip-full-charge]
+  mimirheim-victron-executor print-plan      --config <file> --schedule-file <file> [--soc <percent>] [--now <rfc3339>]
+  mimirheim-victron-executor dry-run         --config <file> --schedule-file <file> [--soc <percent>] [--now <rfc3339>]
   mimirheim-victron-executor version
 
 Commands:
@@ -113,6 +113,9 @@ func cmdRun(args []string, stderr io.Writer) error {
 		"schedule_topic", cfg.MQTT.ScheduleTopic,
 		"battery_capacity_kwh", cfg.Victron.BatteryCapacityKWh,
 		"max_slots", cfg.Victron.MaxSlots)
+	if cfg.Policy.IdleStrategy == "selfconsume" {
+		log.Warn("policy.idle_strategy is selfconsume, which only applies to idle windows the optimiser published no state of charge for; Mimirheim publishes one for every step, so in practice every window is written as targetsoc")
+	}
 	if cfg.Victron.DryRun {
 		log.Warn("dry run: no Victron setting will be written; set victron.dry_run to false to go live")
 	}
@@ -186,8 +189,6 @@ func cmdValidateConfig(args []string, stdout io.Writer) error {
 		cfg.Battery.MinSoc, cfg.Battery.MaxSoc, cfg.Battery.ReserveSoc, cfg.Policy.SocTolerancePct)
 	fmt.Fprintf(stdout, "  grid charge / export  %t / %t\n", cfg.Policy.AllowGridCharge, cfg.Policy.AllowBatteryExport)
 	fmt.Fprintf(stdout, "  stale after           %s (fallback: %s)\n", cfg.Policy.StaleAfter, cfg.Policy.FallbackOnInvalid)
-	fmt.Fprintf(stdout, "  full charge           enabled=%t every %s, hold %s, success at %.1f%%\n",
-		cfg.Policy.FullCharge.Enabled, cfg.Policy.FullCharge.Interval, cfg.Policy.FullCharge.HoldDuration, cfg.Policy.FullCharge.SuccessSoc)
 	fmt.Fprintf(stdout, "  state file            %s\n", cfg.State.Path)
 	if cfg.HTTP.Enabled {
 		fmt.Fprintf(stdout, "  http endpoint         %s\n", cfg.HTTP.Listen)
@@ -209,7 +210,6 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	socFlag := fs.Float64("soc", -1, "starting state of charge in percent; required when no GX is reachable")
 	nowFlag := fs.String("now", "", "evaluate as if it were this RFC3339 time (default: the current time)")
 	solveTimeFlag := fs.String("solve-time", "", "solve time to assume when the payload carries none (RFC3339)")
-	skipFullCharge := fs.Bool("skip-full-charge", false, "do not inject the periodic full-charge window, to preview the plain conversion")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -278,20 +278,6 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 		return fmt.Errorf("--soc %.2f is not a percentage", soc)
 	}
 
-	store, err := state.Open(cfg.State.Path, log)
-	if err != nil {
-		// Planning must work without a writable state directory.
-		log.Warn("continuing without the state file", "error", err)
-	}
-	st := state.State{}
-	if store != nil {
-		st = store.Get()
-	}
-	decision := policy.DecideFullCharge(cfg, st, sch, now, soc, true)
-	if *skipFullCharge {
-		decision = policy.FullChargeDecision{Reason: "skipped (--skip-full-charge)"}
-	}
-
 	plan, err := scheduler.Build(sch, scheduler.Options{
 		Now:                   now,
 		StartSoc:              soc,
@@ -301,13 +287,12 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 		Policy:                cfg.Policy,
 		MaxSlots:              cfg.Victron.MaxSlots,
 		MergePowerToleranceKW: cfg.Battery.PowerToleranceKW / 2,
-		FullCharge:            decision.Window,
 	})
 	if err != nil {
 		return err
 	}
 
-	printPlan(stdout, plan, sch, decision, now)
+	printPlan(stdout, plan, sch, now)
 
 	if dryRun {
 		client, err := newDryRunClient(cfg, log)
@@ -326,7 +311,7 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 }
 
 // printPlan renders a plan for a human.
-func printPlan(w io.Writer, plan scheduler.Plan, sch mimirheim.Schedule, d policy.FullChargeDecision, now time.Time) {
+func printPlan(w io.Writer, plan scheduler.Plan, sch mimirheim.Schedule, now time.Time) {
 	fmt.Fprintf(w, "schedule solved at %s (%s old), status %q, format %s, time source %s\n",
 		sch.SolveTime.Format(time.RFC3339), now.Sub(sch.SolveTime).Round(time.Second), sch.SolveStatus, sch.Format, sch.TimeSource)
 	if sch.BatteryDevice != "" {
@@ -334,7 +319,7 @@ func printPlan(w io.Writer, plan scheduler.Plan, sch mimirheim.Schedule, d polic
 	}
 	fmt.Fprintf(w, "start soc %.2f%% (%s), %d input steps, %d dropped as past, %d slots\n",
 		plan.StartSoc, plan.StartSocSource, plan.InputSteps, plan.DroppedPastSteps, len(plan.Slots))
-	fmt.Fprintf(w, "full charge: %s\n\n", d.Reason)
+	fmt.Fprintln(w)
 
 	fmt.Fprintf(w, "%-3s %-20s %-9s %-8s %-11s %-24s %s\n", "#", "start (utc)", "duration", "target", "strategy", "restrictions", "feed-in")
 	for i, s := range plan.Slots {

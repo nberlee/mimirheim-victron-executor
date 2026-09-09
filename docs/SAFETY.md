@@ -95,21 +95,19 @@ Three system settings are kept in step with the configuration, because leaving t
 
 `/Settings/DynamicEss/GridImportLimit` and `GridExportLimit` have the same `-1` default and are **not** written: they are grid-connection policy rather than battery policy. If your system uses them, set them once by hand.
 
-## The periodic full charge
+## Battery care belongs to the optimiser
 
-With BatteryLife disabled, nothing in the stack ever takes the battery to 100%, and the BMS loses its cell balancing and its SOC calibration. Upstream `venus-dynamicess` registers `FullChargeInterval` and `FullChargeDuration` settings but does not act on them: in local mode the full charge is the local scheduler's job. That is what `policy.full_charge` is.
+With BatteryLife disabled, nothing in the Victron stack ever takes the battery to 100%, and the BMS loses its cell balancing and its SOC calibration. Upstream `venus-dynamicess` registers `FullChargeInterval` and `FullChargeDuration` settings but does not act on them: in local mode the periodic full charge is the local scheduler's job.
 
-How it works:
+This executor used to own that job. It does not any more. Mimirheim plans the climb to the top inside the solve, so the cost of getting there is weighed against prices instead of imposed on a plan that assumed something else, and the hold at the top is planned as ordinary steps rather than injected over them. Two mechanisms both deciding when to charge to 100% would fight: one would place the window, the other would override it, and neither would be looking at what the other had done.
 
-- A full charge is due when the last recorded success is older than `policy.full_charge.interval` (14 days), when an operator posts to `/full-charge/force`, or when there is no recorded success at all. A fresh installation is therefore due immediately, on the assumption that an uncalibrated BMS is the problem this policy exists to solve. If the battery was calibrated recently by other means, post to `/full-charge/mark-success` once after installing.
-- The window overrides the schedule from its start: the battery charges at `battery.max_charge_kw` until `policy.full_charge.target_soc`, then holds there for `policy.full_charge.hold_duration`. Grid charging inside the window follows `policy.full_charge.allow_grid_charge`, independently of the normal policy. Battery export is always forbidden inside the window.
-- With `prefer_cheapest_window` and a price series (from `mqtt.prices_topic`, since the schedule payload carries no prices), the cheapest window that fits before `max_delay_after_due` is chosen. Without prices it starts immediately and says so in the log: a late calibration is worse than an expensive one.
-- The start time is stored in `full_charge_in_progress_since_utc` and reused on every cycle, so the window cannot slide forward forever. That bookkeeping only advances when the window is really being executed: not in a dry run, not after a failed write, and not while Dynamic ESS is still disabled because `victron.set_mode_when_valid` is off. A measured SOC above the threshold is recorded either way, because that is an observation about the battery rather than about an attempt.
-- Success is recorded from the **measured** SOC reaching `policy.full_charge.success_soc`, never from the fact that a window aimed at 100%. The window is kept in the schedule until the hold time after that moment has passed.
-- If an attempt is overdue but the battery is above the success threshold, that counts as a success, not a failure: the executor may simply not have been running when the battery got there.
-- An attempt that runs far longer than the estimated charge time plus the hold is abandoned. The moment is recorded in `full_charge_last_abandoned_utc` and no new attempt starts for a quarter of the interval (at least six hours). Without that throttle, a battery whose BMS never reports `success_soc` (for example a pack that stops at 97% while the threshold is 98%) would override every optimiser plan forever. `POST /full-charge/force` ignores the throttle.
+Mimirheim's policy is **disabled by default** (`soc_ratchet.enabled: false`, per battery), so it has to be enabled under the battery it applies to. Until it is, nothing in the stack takes the pack to 100%: not Mimirheim, not this executor, and not BatteryLife if that has been switched off.
 
-The full charge deliberately bypasses the optimiser: it charges when battery care says so, not when the price says so. It also bypasses Mimirheim's view of the grid limits, so keep `battery.max_charge_kw` at or below what the inverter and the grid connection can actually take.
+What that leaves here:
+
+- The hold arrives as steps with little or no battery power in them. It is constrained upstream as "at or above the target" rather than as an exact value, so a small surplus can keep trickling in throughout and the steps need not be flat. A step below `policy.idle_threshold_kw` becomes an idle window and takes its target SOC from the optimiser's own `soc_kwh`, so a hold planned for 100% is written as 100% rather than as whatever the accumulated efficiency error says; one drawing more than that is an ordinary charging step and its target is integrated from its power like any other. Which steps the hold covers is read from the payload rather than guessed at, and they are never merged into the windows around them. See [ARCHITECTURE.md](ARCHITECTURE.md#soc-conversion) and [Packing into 48 slots](ARCHITECTURE.md#packing-into-48-slots).
+- The SOC window (`battery.min_soc` .. `battery.max_soc`, widened by `policy.soc_tolerance_pct`) still applies to every window, including the ones that hold at the top. A plan that aims above `battery.max_soc` is rejected, or clamped with `policy.clamp_soc`. If the optimiser is configured to reach 100%, `battery.max_soc` must allow it.
+- `battery.max_charge_kw` still caps what any window may ask for, and the warning about `/Control/ActiveSocLimit` still fires when a plan aims below the enforced floor.
 
 ## What remains enforced by Victron
 
@@ -159,7 +157,7 @@ These need a system with a battery and an inverter actually attached, not a demo
 
 - that the controller ramps the state of charge linearly towards `TargetSoc` across a merged window, rather than reaching it early and idling;
 - what charge and discharge rates it really asks for, and how they compare with the plan;
-- that a full charge to 100% behaves as the battery-care policy intends, including how the BMS reports the last few percent;
+- that a schedule which climbs to 100% and holds there actually balances the pack, including how the BMS reports the last few percent;
 - that `/data/rc.local` runs early enough to re-create the `/service` symlink after a firmware update.
 
 ## Before going live
@@ -175,10 +173,13 @@ These need a system with a battery and an inverter actually attached, not a demo
 
 ## What the review loop was still finding when it stopped
 
-This code was reviewed in repeated adversarial rounds. The later rounds returned four, five, six and four findings, and a recurring share of each round's items had been introduced by the previous round's fixes - the loop was ended deliberately rather than driven to zero, on the grounds that failure-handling code of this kind will keep yielding narrower edges to a thorough reviewer. These are the known residual items, both of which fail in the safe direction:
+This code was reviewed in repeated adversarial rounds. The later rounds returned four, five, six and four findings, and a recurring share of each round's items had been introduced by the previous round's fixes - the loop was ended deliberately rather than driven to zero, on the grounds that failure-handling code of this kind will keep yielding narrower edges to a thorough reviewer.
+
+Almost every one of those findings was in one layer: the state machine of the periodic full charge, and what happened to it when a write or a state save failed part way through. That layer is gone. Mimirheim owns the periodic full charge now, so there is no attempt to abandon, no hold deadline to be wrong about, and no observation about the battery that has to be recorded before anything may be written. The convergence the review loop could not reach by patching came from deletion.
+
+These are the known residual items, all of which fail in the safe direction:
 
 - A D-Bus that keeps losing the replies to writes that took effect will switch Dynamic ESS on and off once per published solve. The executor refuses to resend the *same* solve for exactly this reason, but each genuinely new solve is a new attempt and is tried. The alternative, a backoff that ignores fresh optimiser output, was judged worse.
 - The record of a solve that was only half written holds one solve. If an optimiser republishes an older solve after a newer one, that older solve is no longer recognised and may be attempted again. In practice the schedule topic is retained and carries the newest solve, so this needs a broker replaying an old payload.
-- If the battery reaches the full-charge threshold at the same moment the state file becomes unwritable, that observation cannot be recorded. The executor refuses to write a new window, so it cannot make things worse, but the window already on the GX holds until the deadline it was written with, which can be later than the measured one. It resolves as soon as the state file works again.
-- The state file's directory entry is synced after the rename so that a record survives a power cut rather than only a process kill. That sync failing is reported as a warning, not an error: by then the new state is what every reader sees, and reporting failure would make an override or a full-charge request take effect while its operator is told it did not. The consequence is that a state update can be lost by a power cut, in a narrow window, with a warning in the log. That path has not been exercised on the GX's own flash filesystem.
+- The state file's directory entry is synced after the rename so that a record survives a power cut rather than only a process kill. That sync failing is reported as a warning, not an error: by then the new state is what every reader sees, and reporting failure would make an override take effect while its operator is told it did not. The consequence is that a state update can be lost by a power cut, in a narrow window, with a warning in the log. That path has not been exercised on the GX's own flash filesystem.
 - The last rounds of review were static analysis only - the reviewer could not run the test suite in its sandbox - so its conclusions and the test suite verify this code by different means rather than confirming each other.
