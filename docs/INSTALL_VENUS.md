@@ -74,9 +74,10 @@ make build      # writes dist/mimirheim-victron-executor-linux-{amd64,arm64,armv
 ## 3. Copy the files
 
 ```sh
-# from the development machine, with <gx> the GX address
+# from the development machine, with <gx> the GX address and <arch> the
+# binary suffix from the table in section 2 (armv7, arm64 or amd64)
 ssh root@<gx> 'mkdir -p /data/mimirheim-victron-executor/deploy'
-scp dist/mimirheim-victron-executor-linux-armv7 \
+scp dist/mimirheim-victron-executor-linux-<arch> \
     root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor
 scp -r deploy/venus-runit root@<gx>:/data/mimirheim-victron-executor/deploy/
 scp deploy/example-config.yaml \
@@ -216,8 +217,9 @@ Deleting the file makes the executor believe nothing was ever written, so the fi
 ## 9. Upgrading
 
 ```sh
+# <arch> as in section 3
 svc -d /service/mimirheim-victron-executor
-scp dist/mimirheim-victron-executor-linux-armv7 \
+scp dist/mimirheim-victron-executor-linux-<arch> \
     root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor
 ssh root@<gx> '/data/mimirheim-victron-executor/deploy/venus-runit/install.sh'
 svc -u /service/mimirheim-victron-executor
