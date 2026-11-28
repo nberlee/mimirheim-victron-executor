@@ -1,0 +1,57 @@
+name: Release
+
+# Builds the GX binaries for a version tag and publishes them as a GitHub
+# release. Tag with: git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # git describe needs the tags for the version string
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check
+        run: make check
+
+      - name: Build
+        run: make build VERSION="${GITHUB_REF_NAME}"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          # Each archive carries what install.sh needs next to the binary:
+          # the runit scripts and the example configuration.
+          mkdir -p release
+          for bin in dist/mimirheim-victron-executor-linux-*; do
+            arch="${bin##*-linux-}"
+            dir="mimirheim-victron-executor-${GITHUB_REF_NAME}-linux-${arch}"
+            mkdir -p "release/${dir}/deploy"
+            cp "${bin}" "release/${dir}/mimirheim-victron-executor"
+            cp -r deploy/venus-runit deploy/example-config.yaml "release/${dir}/deploy/"
+            cp LICENSE README.md "release/${dir}/"
+            tar -C release -czf "release/${dir}.tar.gz" "${dir}"
+            cp "${bin}" "release/mimirheim-victron-executor-linux-${arch}"
+          done
+          cd release
+          sha256sum *.tar.gz mimirheim-victron-executor-linux-* > SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          case "${GITHUB_REF_NAME}" in v0.*|*-*) prerelease="--prerelease" ;; esac
+          gh release create "${GITHUB_REF_NAME}" ${prerelease} --generate-notes \
+            release/*.tar.gz release/mimirheim-victron-executor-linux-* release/SHA256SUMS

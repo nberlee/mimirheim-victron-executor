@@ -1,0 +1,19 @@
+name: Feature request
+description: Something the executor should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like the executor to do?
+      description: The executor writes what the optimiser planned and keeps the fail-safe; anything that decides when to charge or discharge belongs in the optimiser instead.
+  - type: input
+    id: setup
+    attributes:
+      label: GX device, Venus OS version and inverter

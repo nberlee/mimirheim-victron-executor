@@ -13,6 +13,11 @@ Mimirheim optimiser (elsewhere)
         -> the stock Victron Dynamic ESS controller executes the schedule
 ```
 
+> [!WARNING]
+> This program writes the settings that decide when a battery charges, discharges and exports, on a live energy system. It starts in dry run and writes nothing until you turn that off. Read [docs/SAFETY.md](docs/SAFETY.md) before you do: it describes what can go wrong, what the fail-safe does about it, and what this executor cannot protect you from. You use it at your own risk; see the [license](LICENSE).
+>
+> This is an independent project. It is not affiliated with, endorsed by or supported by Victron Energy. Victron, Cerbo GX, Ekrano GX and Venus OS are names of Victron Energy B.V.
+
 ## What it does not do
 
 It does not replace, patch or wrap the Victron Dynamic ESS controller. That controller stays exactly as the firmware ships it and remains the only thing that drives the inverter; ESS, DVCC and the BMS keep every limit they have today. This service only writes settings the controller already reads.
@@ -105,7 +110,7 @@ The override is persisted in the state file, so it also survives a restart.
 
 ## Installation on Venus OS
 
-See [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md). With [just](https://just.systems) on the development machine and nothing on the GX:
+Prebuilt binaries for every GX architecture are on the [releases page](https://github.com/nberlee/mimirheim-victron-executor/releases), each with an archive that installs on the GX without a development machine. See [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md). With [just](https://just.systems) on the development machine and nothing on the GX:
 
 ```sh
 cp .deploy.env.example .deploy.env       # then edit: GX_HOST, GX_SSH_OPTS
@@ -158,3 +163,9 @@ just --list       # the deployment recipes
 ```
 
 No cgo, three dependencies (paho MQTT, godbus, yaml), Go 1.26.
+
+Pushing a `v*` tag builds the binaries and publishes a GitHub release (`.github/workflows/release.yml`). Security problems: see [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE). Mimirheim itself is a separate project with its own license; this executor only reads the schedule it publishes.

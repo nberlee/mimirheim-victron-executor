@@ -65,11 +65,24 @@ uname -m
 
 Cerbo GX and Ekrano GX are 64-bit hardware, but the Venus OS userland has historically been 32-bit ARM, so `armv7l` is the common answer. Check rather than assume; the binaries are static and have no dependencies either way.
 
-Build them on the development machine:
+Download them from the [releases page](https://github.com/nberlee/mimirheim-victron-executor/releases), or build them on the development machine:
 
 ```sh
 make build      # writes dist/mimirheim-victron-executor-linux-{amd64,arm64,armv7}
 ```
+
+Each release also has an archive per architecture with the binary, `deploy/venus-runit/` and `deploy/example-config.yaml` laid out the way the GX expects them, so a release can be installed without a development machine at all:
+
+```sh
+# on the GX; <version> as on the releases page, <arch> from the table above
+cd /tmp
+wget https://github.com/nberlee/mimirheim-victron-executor/releases/download/<version>/mimirheim-victron-executor-<version>-linux-<arch>.tar.gz
+mkdir -p /data/mimirheim-victron-executor
+tar -xzf mimirheim-victron-executor-<version>-linux-<arch>.tar.gz --strip-components=1 -C /data/mimirheim-victron-executor
+[ -f /data/mimirheim-victron-executor/config.yaml ] || cp /data/mimirheim-victron-executor/deploy/example-config.yaml /data/mimirheim-victron-executor/config.yaml
+```
+
+Then continue with section 4. Check the download against `SHA256SUMS` on the same release page.
 
 ## 3. Copy the files
 

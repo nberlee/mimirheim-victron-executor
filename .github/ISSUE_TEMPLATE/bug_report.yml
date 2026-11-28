@@ -1,0 +1,64 @@
+name: Bug report
+description: The executor did something wrong, or did not do what it should have.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Remove passwords and anything else private from what you paste below; the MQTT password in particular appears in `config.yaml` unless you use a password file.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include times, and whether they are local or UTC.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Executor version
+      description: The `version` field from `curl -s localhost:8097/state`, or `mimirheim-victron-executor version`.
+    validations:
+      required: true
+  - type: input
+    id: gx
+    attributes:
+      label: GX device and Venus OS version
+      placeholder: Cerbo GX MK2, Venus OS v3.85
+    validations:
+      required: true
+  - type: input
+    id: inverter
+    attributes:
+      label: Inverter / charger
+      description: The Multi RS and the VE.Bus Multis keep the ESS minimum SoC in different places, so this matters.
+      placeholder: 3x Multi RS Solar 48/6000, or MultiPlus-II 48/5000 (VE.Bus)
+    validations:
+      required: true
+  - type: dropdown
+    id: dryrun
+    attributes:
+      label: Mode
+      options:
+        - dry run
+        - live
+    validations:
+      required: true
+  - type: textarea
+    id: state
+    attributes:
+      label: Status snapshot
+      description: Output of `curl -s localhost:8097/state` on the GX.
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: The relevant part of `/var/log/mimirheim-victron-executor/current`, decoded with `tai64nlocal`.
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: Your `config.yaml`, with the password removed.
+      render: yaml
