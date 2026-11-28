@@ -40,14 +40,14 @@ A complete example is [examples/schedule-generic.json](../examples/schedule-gene
 | `step_seconds` | no | the step length for steps without `duration_seconds`. Default `victron.schedule_step_seconds` (900). |
 | `horizon_start_utc` | no | the start of step 0, for steps that carry no timestamp of their own. Without it, step 0 starts at `solve_time_utc` floored to the step length. |
 
-**Step timestamps: all or nothing.** Either every step carries `start_utc`, or none does. When the first step has one, a later step without one is refused rather than placed by position. When none has one, the steps are placed by position from `horizon_start_utc`, or failing that from `solve_time_utc`; `triggered_at_utc` alone is not enough to place them, and such a payload is refused with `schedule_has_no_time_anchor`.
+**Step timestamps.** Give every step a `start_utc`; that is the unambiguous form. Once the first step has one, every later step must have one too, and a step without one is refused rather than placed by position. When the first step has none, steps without a timestamp are placed by position from `horizon_start_utc`, or failing that from `solve_time_utc`; `triggered_at_utc` alone is not enough to place them, and such a payload is refused with `schedule_has_no_time_anchor`.
 
 ### Per step
 
 | field | required | meaning |
 | ----- | -------- | ------- |
 | `battery_kw` | yes | the planned battery power in kW. **Positive is discharging** (the battery produces power), negative is charging. Set `mimirheim.sign_convention: positive_charge` if your optimiser uses the opposite sign. |
-| `start_utc` | recommended | the start of the step, RFC 3339. Steps are sorted by start time and must not overlap. See *all or nothing* above. |
+| `start_utc` | recommended | the start of the step, RFC 3339. Steps are sorted by start time and must not overlap. See *step timestamps* above. |
 | `duration_seconds` | no | the length of the step; defaults to `step_seconds`. |
 | `grid_export_kw` | no | planned export to the grid. A discharging step that exports becomes an export window with grid feed-in allowed, and the battery's share of it is checked against `policy.allow_battery_export`. Without it, a discharge is treated as covering the house. |
 | `grid_import_kw` | no | planned import from the grid. On a charging step it is how the executor tells grid charging from solar charging, for `policy.allow_grid_charge`. |
@@ -66,7 +66,7 @@ Reasons that come from the schedule itself:
 | reason | cause |
 | ------ | ----- |
 | `schedule_unparsable` | the JSON cannot be read, it has no steps, a step has no battery power, a step has a duration of zero or less, or a later step lacks the timestamp the first one has |
-| `schedule_has_no_time_anchor` | the payload has no `solve_time_utc` (or `triggered_at_utc`), or its steps cannot be placed in time (see *all or nothing* above) |
+| `schedule_has_no_time_anchor` | the payload has no `solve_time_utc` (or `triggered_at_utc`), or its steps cannot be placed in time (see *step timestamps* above) |
 | `solve_status_not_accepted` | `solve_status` is not in `policy.accepted_solve_statuses` |
 | `schedule_stale` | `solve_time_utc` is older than `policy.stale_after` |
 | `schedule_in_the_future` | `solve_time_utc` or the first step lies further in the future than `policy.schedule_time_tolerance`; check the clocks |

@@ -205,7 +205,7 @@ Three places describe the same battery, and they have to agree:
 | minimum SOC | `min_soc_kwh` | `battery.min_soc` | ESS minimum SoC (on a Multi RS: the inverter's own ESS setting) |
 | charge / discharge power | `charge_segments`, `discharge_segments` | `battery.max_charge_kw`, `max_discharge_kw` | written by the executor |
 
-A capacity mismatch makes every target drift. A minimum SOC on the GX above the other two means the battery stops discharging at the GX's floor while the plan expects it to go lower: the executor warns about every window that aims below it, and with zero-exchange windows the plans built on top of that can leave the allowed range and be rejected.
+A capacity mismatch makes every target drift. A minimum SOC on the GX above the other two means the battery stops discharging at the GX's floor while the plan expects it to go lower: the executor warns when a window aims below it, and with zero-exchange windows the plans built on top of that can leave the allowed range and be rejected.
 
 ## Tested on
 

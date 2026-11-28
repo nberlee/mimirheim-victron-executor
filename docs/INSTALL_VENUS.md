@@ -246,7 +246,7 @@ ssh root@<gx> 'cd /data/mimirheim-victron-executor &&
     svc -t /service/mimirheim-victron-executor'
 ```
 
-From a release archive on the GX itself: unpack it to a temporary directory, let the new version check the configuration, and only then stop the service, copy it into place and start it again. The archive contains no `config.yaml`, so yours is kept, and the plan already written keeps running on the GX while the service is down.
+From a release archive on the GX itself: unpack it to a temporary directory, let the new version check the configuration, and only then put it in place and restart the service. The archive contains no `config.yaml`, so yours is kept.
 
 ```sh
 # in a subshell, so that set -e ends the commands and not your SSH session
@@ -256,10 +256,14 @@ From a release archive on the GX itself: unpack it to a temporary directory, let
   tar -xzf mimirheim-victron-executor-<version>-linux-<arch>.tar.gz --strip-components=1 -C mve-new
   # the new version must accept the current configuration before anything is replaced
   mve-new/mimirheim-victron-executor validate-config --config /data/mimirheim-victron-executor/config.yaml
-  svc -d /service/mimirheim-victron-executor
+  # the binary goes in under a temporary name on /data and is then renamed
+  # over the old one: a rename replaces a running executable safely, a copy
+  # onto it fails with "Text file busy"
+  mv mve-new/mimirheim-victron-executor /data/mimirheim-victron-executor/mimirheim-victron-executor.new
   cp -r mve-new/. /data/mimirheim-victron-executor/
+  mv /data/mimirheim-victron-executor/mimirheim-victron-executor.new /data/mimirheim-victron-executor/mimirheim-victron-executor
   /data/mimirheim-victron-executor/deploy/venus-runit/install.sh
-  svc -u /service/mimirheim-victron-executor
+  svc -t /service/mimirheim-victron-executor
 )
 ```
 
