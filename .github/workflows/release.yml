@@ -33,7 +33,9 @@ jobs:
           # Each archive carries what install.sh needs next to the binary:
           # the runit scripts and the example configuration.
           mkdir -p release
-          for bin in dist/mimirheim-victron-executor-linux-*; do
+          # Only the architectures Victron builds GX devices on. The amd64
+          # build exists for development machines and is not released.
+          for bin in dist/mimirheim-victron-executor-linux-armv7 dist/mimirheim-victron-executor-linux-arm64; do
             arch="${bin##*-linux-}"
             dir="mimirheim-victron-executor-${GITHUB_REF_NAME}-linux-${arch}"
             mkdir -p "release/${dir}/deploy"

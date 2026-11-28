@@ -61,9 +61,8 @@ uname -m
 | ---------- | ------------------------------------------- |
 | `armv7l` | `mimirheim-victron-executor-linux-armv7` |
 | `aarch64` | `mimirheim-victron-executor-linux-arm64` |
-| `x86_64` | `mimirheim-victron-executor-linux-amd64` |
 
-Cerbo GX and Ekrano GX are 64-bit hardware, but the Venus OS userland has historically been 32-bit ARM, so `armv7l` is the common answer. Check rather than assume; the binaries are static and have no dependencies either way.
+GX devices are ARM, so releases contain only these two. Cerbo GX and Ekrano GX are 64-bit hardware, but the Venus OS userland has historically been 32-bit ARM: a Cerbo GX on v3.80 answered `armv7l`, and one on v3.85 `aarch64`. Check rather than assume; the binaries are static and have no dependencies either way. `make build` also produces a `linux-amd64` binary, for running the tests and the dry run on a development machine.
 
 Download them from the [releases page](https://github.com/nberlee/mimirheim-victron-executor/releases), or build them on the development machine:
 
@@ -88,7 +87,7 @@ Then continue with section 4. Check the download against `SHA256SUMS` on the sam
 
 ```sh
 # from the development machine, with <gx> the GX address and <arch> the
-# binary suffix from the table in section 2 (armv7, arm64 or amd64)
+# binary suffix from the table in section 2 (armv7 or arm64)
 ssh root@<gx> 'mkdir -p /data/mimirheim-victron-executor/deploy'
 scp dist/mimirheim-victron-executor-linux-<arch> \
     root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor
