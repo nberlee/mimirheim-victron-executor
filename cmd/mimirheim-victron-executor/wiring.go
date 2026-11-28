@@ -62,6 +62,8 @@ func applyInputFor(cfg config.Config, plan scheduler.Plan) victron.ApplyInput {
 		SystemEfficiencyPercent: cfg.SystemEfficiencyPercent(),
 		BatteryChargeLimitKW:    chargeLimit,
 		BatteryDischargeLimitKW: dischargeLimit,
+		GridImportLimitKW:       cfg.Victron.GridImportLimitKW,
+		GridExportLimitKW:       cfg.Victron.GridExportLimitKW,
 		SetLocalMode:            cfg.Victron.SetModeWhenValid,
 		TakeOverVRMMode:         cfg.Victron.TakeOverVRMMode,
 		QuiesceMode:             cfg.Victron.QuiesceModeDuringWrite,

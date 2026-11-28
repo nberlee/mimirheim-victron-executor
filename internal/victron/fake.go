@@ -32,6 +32,9 @@ type FakeBus struct {
 	values  map[string]Value
 	ops     []Op
 	missing map[string]bool
+	// services is every service name a value was seeded for, which is what
+	// ListServices reports.
+	services map[string]bool
 
 	// SetHook, when set, is consulted before a write is stored. A non-nil
 	// error makes the write fail; the operation is still recorded.
@@ -48,7 +51,7 @@ type FakeBus struct {
 
 // NewFakeBus returns an empty fake bus.
 func NewFakeBus() *FakeBus {
-	return &FakeBus{values: map[string]Value{}, missing: map[string]bool{}}
+	return &FakeBus{values: map[string]Value{}, missing: map[string]bool{}, services: map[string]bool{}}
 }
 
 func key(service, path string) string { return service + path }
@@ -58,6 +61,7 @@ func (f *FakeBus) Seed(service, path string, v Value) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.values[key(service, path)] = v
+	f.services[service] = true
 }
 
 // SeedMissing marks a path as non-existent, the way a firmware that does not
@@ -125,6 +129,21 @@ func (f *FakeBus) GetTree(_ context.Context, service, path string) (map[string]V
 			out[strings.TrimPrefix(p, prefix)] = v
 		}
 	}
+	return out, nil
+}
+
+// ListServices implements Bus. It reports the services values were seeded
+// for.
+func (f *FakeBus) ListServices(_ context.Context, prefix string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for s := range f.services {
+		if strings.HasPrefix(s, prefix) {
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 

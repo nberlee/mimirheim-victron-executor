@@ -31,6 +31,11 @@ type ApplyInput struct {
 	// their -1 default is a trap.
 	BatteryChargeLimitKW    float64
 	BatteryDischargeLimitKW float64
+	// GridImportLimitKW and GridExportLimitKW are written when not nil; 0
+	// is a valid limit. See PathGridImportLimit for why leaving them at
+	// their -1 default breaks a Multi RS.
+	GridImportLimitKW *float64
+	GridExportLimitKW *float64
 	// SetLocalMode requests /Settings/DynamicEss/Mode = 4 after all writes
 	// succeeded.
 	SetLocalMode bool
@@ -134,6 +139,14 @@ func (c *Client) Apply(ctx context.Context, in ApplyInput, log *slog.Logger) (Ap
 			return res, fmt.Errorf("%s %.3f kW out of range", name, v)
 		}
 	}
+	for name, v := range map[string]*float64{
+		"grid import limit": in.GridImportLimitKW,
+		"grid export limit": in.GridExportLimitKW,
+	} {
+		if v != nil && (math.IsNaN(*v) || *v < 0 || *v > MaxBatteryPowerLimitKW) {
+			return res, fmt.Errorf("%s %.3f kW out of range", name, *v)
+		}
+	}
 	if in.SystemEfficiencyPercent != 0 &&
 		(in.SystemEfficiencyPercent < MinSystemEfficiencyPercent || in.SystemEfficiencyPercent > MaxSystemEfficiencyPercent) {
 		return res, fmt.Errorf("system efficiency %.2f%% outside the range Dynamic ESS accepts (%.0f..%.0f)",
@@ -215,6 +228,16 @@ func (c *Client) Apply(ctx context.Context, in ApplyInput, log *slog.Logger) (Ap
 	if in.BatteryDischargeLimitKW > 0 {
 		if err := write(Setting{PathBatteryDischargeLimit, Float(in.BatteryDischargeLimitKW)}); err != nil {
 			return res, fmt.Errorf("write battery discharge limit: %w", err)
+		}
+	}
+	if in.GridImportLimitKW != nil {
+		if err := write(Setting{PathGridImportLimit, Float(*in.GridImportLimitKW)}); err != nil {
+			return res, fmt.Errorf("write grid import limit: %w", err)
+		}
+	}
+	if in.GridExportLimitKW != nil {
+		if err := write(Setting{PathGridExportLimit, Float(*in.GridExportLimitKW)}); err != nil {
+			return res, fmt.Errorf("write grid export limit: %w", err)
 		}
 	}
 
@@ -369,7 +392,7 @@ func (c *Client) readCurrent(ctx context.Context, modeOK bool, log *slog.Logger)
 		return nil
 	}
 	for _, path := range []string{PathMode, PathBatteryCapacity, PathSystemEfficiency,
-		PathBatteryChargeLimit, PathBatteryDischargeLimit} {
+		PathBatteryChargeLimit, PathBatteryDischargeLimit, PathGridImportLimit, PathGridExportLimit} {
 		if err := read(path); err != nil {
 			return nil, err
 		}
@@ -487,6 +510,16 @@ func (c *Client) verify(ctx context.Context, in ApplyInput, log *slog.Logger) er
 	}
 	if in.BatteryDischargeLimitKW > 0 {
 		if err := check(PathBatteryDischargeLimit, Float(in.BatteryDischargeLimitKW)); err != nil {
+			return err
+		}
+	}
+	if in.GridImportLimitKW != nil {
+		if err := check(PathGridImportLimit, Float(*in.GridImportLimitKW)); err != nil {
+			return err
+		}
+	}
+	if in.GridExportLimitKW != nil {
+		if err := check(PathGridExportLimit, Float(*in.GridExportLimitKW)); err != nil {
 			return err
 		}
 	}

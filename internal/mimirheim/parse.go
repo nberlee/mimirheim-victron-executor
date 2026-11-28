@@ -56,6 +56,10 @@ type rawDevice struct {
 	// SocKWh is the state of charge the optimiser predicts for a storage
 	// device. Only Mimirheim releases that publish it fill it in.
 	SocKWh *float64 `json:"soc_kwh"`
+	// ZeroExchangeActive is Mimirheim's per-step control authority flag:
+	// null when the device has no zero-exchange capability, true on the steps
+	// where it is the closed-loop zero-exchange enforcer.
+	ZeroExchangeActive *bool `json:"zero_exchange_active"`
 }
 
 type rawStep struct {
@@ -185,6 +189,9 @@ func Parse(payload []byte, opts ParseOptions) (Schedule, error) {
 		if careTarget != nil && horizonSteps[i] >= careFirst && horizonSteps[i] <= careLast {
 			kwh := *careTarget
 			st.CareTargetKWh = &kwh
+		}
+		if st.ZeroExchange != nil {
+			sch.ZeroExchangeCapable = true
 		}
 		sch.Steps = append(sch.Steps, st)
 	}
@@ -347,6 +354,10 @@ func convertStep(index int, rs rawStep, origin time.Time, stepDur time.Duration,
 			return st, fmt.Errorf("device %q has type %q in this step, not \"battery\"", battery, dev.Type)
 		}
 		st.BatteryKW = *dev.KW
+		if dev.ZeroExchangeActive != nil {
+			v := *dev.ZeroExchangeActive
+			st.ZeroExchange = &v
+		}
 	default:
 		return st, errors.New("no battery power: neither battery_kw nor a battery device is present")
 	}

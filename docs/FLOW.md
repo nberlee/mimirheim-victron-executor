@@ -85,7 +85,9 @@ flowchart LR
     P2[policy.allow_battery_export = false] --> R2["Restrictions |= BAT2GRID"]
     I1[intent = export,\nexport allowed] --> R3["Restrictions &= ~BAT2GRID\nAllowGridFeedIn = true"]
     G1[step exports to grid, or\ndefault_allow_grid_feed_in] --> F1[AllowGridFeedIn = true]
-    I2[intent = idle,\nidle_strategy = selfconsume,\nno predicted SOC in step] --> S1[Strategy = SELFCONSUME]
+    I2[unflagged step, intent = idle,\nidle_strategy = selfconsume,\nno predicted SOC in step] --> S1[Strategy = SELFCONSUME]
+    Z1[zero_exchange_active = true,\nmax_soc = 100,\nESS floor known and >= min_soc - tol,\nnot a care hold or top hold,\nstill in range after saturation] --> S3["Strategy = SELFCONSUME\nAllowGridFeedIn = default\npolicy restrictions"]
+    Z2[flagged step that fails\nany of those] --> S2
     ELSE[everything else] --> S2[Strategy = TARGETSOC]
 ```
 
@@ -103,7 +105,7 @@ flowchart TD
     Q -- yes --> QOFF[Mode = 0]
     Q -- no --> SYS
     QOFF --> SYS
-    SYS[BatteryCapacity,\nSystemEfficiency,\nBatteryChargeLimit,\nBatteryDischargeLimit] --> SLOTS
+    SYS[BatteryCapacity,\nSystemEfficiency,\nBatteryChargeLimit,\nBatteryDischargeLimit,\nGridImportLimit,\nGridExportLimit] --> SLOTS
 
     subgraph SLOTS [for slot 0..47]
         direction TD

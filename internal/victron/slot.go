@@ -84,10 +84,22 @@ const (
 	// 1 kW. Writing the real limits avoids that.
 	PathBatteryChargeLimit    = "/Settings/DynamicEss/BatteryChargeLimit"
 	PathBatteryDischargeLimit = "/Settings/DynamicEss/BatteryDischargeLimit"
+	// PathGridImportLimit and PathGridExportLimit cap the grid power
+	// venus-dynamicess requests for a window, in kW.
+	//
+	// They must be set. localsettings registers -1, which venus-dynamicess
+	// reads as None, and on a Multi RS (MultiRsDevice.charge, discharge and
+	// idle, dynamicess.py v3.85) the setpoint is then clamped with
+	// grid_export_limit * -1000.0 without a None check. The TypeError aborts
+	// every control loop that has to clamp, and the controller falls back to
+	// plain self-consumption (ReactiveStrategy 93,
+	// SELFCONSUME_UNEXPECTED_EXCEPTION) instead of executing the window.
+	PathGridImportLimit = "/Settings/DynamicEss/GridImportLimit"
+	PathGridExportLimit = "/Settings/DynamicEss/GridExportLimit"
 )
 
 // MaxBatteryPowerLimitKW mirrors the upper bound venus-dynamicess registers
-// for the two battery power limits.
+// for the two battery power limits and the two grid power limits.
 const MaxBatteryPowerLimitKW = 9999.9
 
 // PathActiveSocLimit is the minimum state of charge the ESS/BatteryLife
@@ -96,6 +108,21 @@ const MaxBatteryPowerLimitKW = 9999.9
 // (vebus_device.py, property minsoc). This executor only reads it, to warn
 // when a plan would aim below it.
 const PathActiveSocLimit = "/Control/ActiveSocLimit"
+
+// PathDynamicEssMinimumSoc is where venus-dynamicess publishes the ESS minimum
+// state of charge of the device it selected (dynamicess.py, _set_device and
+// the /DynamicEss/MinimumSoc output). It is only set while Dynamic ESS is
+// active.
+const PathDynamicEssMinimumSoc = "/DynamicEss/MinimumSoc"
+
+// PathEssMinimumSocLimit is the ESS minimum state of charge of a Multi RS,
+// which venus-dynamicess reads from the acsystem service
+// (dynamicess.py, MultiRsDevice.minsoc).
+const PathEssMinimumSocLimit = "/Settings/Ess/MinimumSocLimit"
+
+// AcSystemServicePrefix names the services venus-dynamicess drives on a
+// Multi RS system.
+const AcSystemServicePrefix = "com.victronenergy.acsystem."
 
 // SlotPath returns the settings path of one field of one schedule slot.
 func SlotPath(index int, field string) string {

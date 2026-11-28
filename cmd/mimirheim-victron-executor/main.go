@@ -185,6 +185,7 @@ func cmdValidateConfig(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "  set local mode        %t (Dynamic ESS mode 4)\n", cfg.Victron.SetModeWhenValid)
 	fmt.Fprintf(stdout, "  battery capacity      %.2f kWh\n", cfg.Victron.BatteryCapacityKWh)
 	fmt.Fprintf(stdout, "  system efficiency     %.1f%% (written to /Settings/DynamicEss/SystemEfficiency)\n", cfg.SystemEfficiencyPercent())
+	fmt.Fprintf(stdout, "  grid limits           import %.2f kW / export %.2f kW\n", *cfg.Victron.GridImportLimitKW, *cfg.Victron.GridExportLimitKW)
 	fmt.Fprintf(stdout, "  soc window            %.1f%% .. %.1f%% (reserve %.1f%%, tolerance %.1f%%)\n",
 		cfg.Battery.MinSoc, cfg.Battery.MaxSoc, cfg.Battery.ReserveSoc, cfg.Policy.SocTolerancePct)
 	fmt.Fprintf(stdout, "  grid charge / export  %t / %t\n", cfg.Policy.AllowGridCharge, cfg.Policy.AllowBatteryExport)
@@ -210,6 +211,7 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	socFlag := fs.Float64("soc", -1, "starting state of charge in percent; required when no GX is reachable")
 	nowFlag := fs.String("now", "", "evaluate as if it were this RFC3339 time (default: the current time)")
 	solveTimeFlag := fs.String("solve-time", "", "solve time to assume when the payload carries none (RFC3339)")
+	essMinSocFlag := fs.Float64("ess-min-soc", -1, "ESS minimum state of charge in percent, as the GX enforces it; without it, dry-run reads it from the GX when one is reachable, and the zero-exchange flags are not used when it stays unknown")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -277,6 +279,32 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	if soc > 100 {
 		return fmt.Errorf("--soc %.2f is not a percentage", soc)
 	}
+	var essMinSoc *float64
+	if *essMinSocFlag >= 0 {
+		if *essMinSocFlag > 100 {
+			return fmt.Errorf("--ess-min-soc %.2f is not a percentage", *essMinSocFlag)
+		}
+		v := *essMinSocFlag
+		essMinSoc = &v
+	}
+
+	// dry-run talks to the GX anyway, so it asks for the floor the service
+	// would use. print-plan touches nothing and relies on the flag.
+	var client *victron.Client
+	if dryRun {
+		client, err = newDryRunClient(cfg, log)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		if essMinSoc == nil {
+			if v, ok, err := client.ReadEssMinimumSoc(context.Background()); err != nil {
+				log.Warn("reading the ESS minimum state of charge failed", "error", err)
+			} else if ok {
+				essMinSoc = &v
+			}
+		}
+	}
 
 	plan, err := scheduler.Build(sch, scheduler.Options{
 		Now:                   now,
@@ -287,6 +315,7 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 		Policy:                cfg.Policy,
 		MaxSlots:              cfg.Victron.MaxSlots,
 		MergePowerToleranceKW: cfg.Battery.PowerToleranceKW / 2,
+		EssMinSoc:             essMinSoc,
 	})
 	if err != nil {
 		return err
@@ -295,11 +324,6 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	printPlan(stdout, plan, sch, now)
 
 	if dryRun {
-		client, err := newDryRunClient(cfg, log)
-		if err != nil {
-			return err
-		}
-		defer client.Close()
 		res, err := client.Apply(context.Background(), applyInputFor(cfg, plan), log)
 		if err != nil {
 			return err
@@ -328,6 +352,13 @@ func printPlan(w io.Writer, plan scheduler.Plan, sch mimirheim.Schedule, now tim
 	}
 	fmt.Fprintf(w, "\nfirst slot %s, last slot ends %s, final target soc %.2f%%\n",
 		plan.FirstSlotStart.Format(time.RFC3339), plan.LastSlotEnd.Format(time.RFC3339), plan.FinalTargetSoc)
+	if plan.ZeroExchangeSteps > 0 || plan.ZeroExchangeDeclinedSteps > 0 {
+		fmt.Fprintf(w, "zero exchange: %d steps in %d selfconsume slots, %d flagged steps declined\n",
+			plan.ZeroExchangeSteps, plan.ZeroExchangeSlots, plan.ZeroExchangeDeclinedSteps)
+	}
+	if plan.ZeroExchangeDisabledReason != "" {
+		fmt.Fprintf(w, "zero exchange not used: %s\n", plan.ZeroExchangeDisabledReason)
+	}
 	for _, warn := range plan.Warnings {
 		fmt.Fprintf(w, "warning: %s\n", warn)
 	}

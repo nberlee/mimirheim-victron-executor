@@ -362,6 +362,40 @@ status: require-host
 plan: require-host
     {{ sh }} "curl -s -m 5 localhost:{{ http_port }}/last-plan" | jq .
 
+# Consecutive steps with the same power, intent and window are merged into
+# one line. Times are in this machine's local time zone. kW is the planned
+# battery power, positive when discharging. window is what is written to the
+# GX: zero-exchange (a SELFCONSUME window: the battery holds the grid at zero
+# and absorbs what the forecast got wrong), targetsoc, or targetsoc for a step
+# the optimiser flagged for zero exchange that the executor declined, with
+# the reason.
+[doc("Show the plan as a table, in local time.")]
+schedule: require-host
+    #!/usr/bin/env -S bash -euo pipefail
+    {{ sh }} "curl -s -m 5 localhost:{{ http_port }}/last-plan" | jq -r '
+        def t: sub("\\.[0-9]+"; "") | fromdateiso8601;
+        def window:
+            if .zero_exchange then "zero-exchange"
+            elif (.zero_exchange_declined // "") != "" then "targetsoc (zero-exchange declined: \(.zero_exchange_declined))"
+            else (["targetsoc", "selfconsume", "probattery", "progrid"][.strategy] // "strategy \(.strategy)")
+            end;
+        def key: [(.battery_kw * 10 | round), .intent, window];
+        (.steps // []) as $s
+        | if ($s | length) == 0 then "no plan has been built yet" else
+          (reduce $s[] as $x ([];
+              if length > 0 and (.[-1].key == ($x | key)) then
+                  .[-1].end = (($x.start | t) + $x.duration / 1e9) | .[-1].soc_end = $x.soc_end
+              else
+                  . + [{key: ($x | key), start: ($x.start | t), end: (($x.start | t) + $x.duration / 1e9),
+                        kw: $x.battery_kw, intent: $x.intent, window: ($x | window),
+                        soc_start: $x.soc_start, soc_end: $x.soc_end}]
+              end))
+          | (["from", "to", "kW", "intent", "soc", "window"] | @tsv),
+            (.[] | [(.start | strflocaltime("%a %H:%M")), (.end | strflocaltime("%H:%M")),
+                    (.kw * 10 | round / 10), .intent,
+                    "\(.soc_start | round)% -> \(.soc_end | round)%", .window] | @tsv)
+          end' | column -t -s $'\t'
+
 # Follow the log. runit timestamps are tai64n, so decode them where possible.
 logs: require-host
     {{ sh }} 'tail -F /var/log/{{ binary }}/current | tai64nlocal 2>/dev/null || tail -F /var/log/{{ binary }}/current'

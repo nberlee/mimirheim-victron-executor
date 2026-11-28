@@ -8,6 +8,7 @@
 package scheduler
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -48,7 +49,16 @@ type ProjectedStep struct {
 	Intent   Intent  `json:"intent"`
 	// InProgress marks the step that contains "now"; its energy has been
 	// scaled to the part that is still ahead.
-	InProgress      bool                 `json:"in_progress"`
+	InProgress bool `json:"in_progress"`
+	// Reanchored marks the step in progress whose target is the optimiser's
+	// predicted state of charge at the end of the step rather than the
+	// measured state of charge plus the planned power for the time left.
+	// See activeReanchor.
+	Reanchored bool `json:"reanchored,omitempty"`
+	// CatchUpKW is the average AC power the step in progress needs, from
+	// the measured state of charge, to reach its target in the time left.
+	// Set only on a reanchored step.
+	CatchUpKW       float64              `json:"catch_up_kw,omitempty"`
 	Strategy        victron.Strategy     `json:"strategy"`
 	Restrictions    victron.Restrictions `json:"restrictions"`
 	AllowGridFeedIn bool                 `json:"allow_grid_feed_in"`
@@ -67,7 +77,36 @@ type ProjectedStep struct {
 	// longer window instead of at the end of that one.
 	InCareHold bool `json:"in_care_hold,omitempty"`
 	CareDwell  bool `json:"care_dwell,omitempty"`
+
+	// ZeroExchange marks a step written as SELFCONSUME because the optimiser
+	// made the battery the zero-exchange enforcer for it. See window.
+	ZeroExchange bool `json:"zero_exchange,omitempty"`
+	// ZeroExchangeDeclined says why a step the optimiser flagged for zero
+	// exchange was written as TARGETSOC instead. Empty on every other step.
+	ZeroExchangeDeclined string `json:"zero_exchange_declined,omitempty"`
+	// Saturated marks a zero-exchange step whose projected state of charge
+	// was stopped at the ESS minimum or at full, which is where the
+	// self-consuming battery physically stops.
+	Saturated bool `json:"saturated,omitempty"`
 }
+
+// Reasons recorded in ProjectedStep.ZeroExchangeDeclined.
+const (
+	// DeclinedGated: the plan as a whole could not use zero exchange; see
+	// Plan.ZeroExchangeDisabledReason.
+	DeclinedGated = "gated"
+	// DeclinedCareHold: the step is part of a battery-care hold, whose
+	// target a SELFCONSUME window would discard.
+	DeclinedCareHold = "care_hold"
+	// DeclinedTopHold: the battery is, or is planned to be, full and idle or
+	// charging; self-consuming there would let the house drain a hold at the
+	// top, and a full battery cannot absorb a surplus anyway.
+	DeclinedTopHold = "top_hold"
+	// DeclinedDemoted: even self-consuming, the step would leave the allowed
+	// state of charge range, so it is executed as a plain TARGETSOC window
+	// under the normal rules.
+	DeclinedDemoted = "demoted"
+)
 
 // End returns the exclusive end of the step.
 func (p ProjectedStep) End() time.Time { return p.Start.Add(p.Duration) }
@@ -87,6 +126,10 @@ type Options struct {
 	// MergePowerToleranceKW is how far the battery power of two neighbouring
 	// steps may differ before they are kept as separate windows.
 	MergePowerToleranceKW float64
+	// EssMinSoc is the ESS minimum state of charge of the device Dynamic ESS
+	// drives, in percent, or nil when it is not known. Inside a SELFCONSUME
+	// window it is the only floor, so zero exchange is not used without it.
+	EssMinSoc *float64
 }
 
 // Plan is the complete result of a conversion: the trajectory, the slots to
@@ -99,7 +142,10 @@ type Plan struct {
 	TimeSource     string    `json:"time_source"`
 	StartSoc       float64   `json:"start_soc"`
 	StartSocSource string    `json:"start_soc_source"`
-	FinalTargetSoc float64   `json:"final_target_soc"`
+	// FinalTargetSoc is the target written into the last window. When that
+	// window is a zero-exchange SELFCONSUME window, the controller does not
+	// follow it and it is only the projected state of charge.
+	FinalTargetSoc float64 `json:"final_target_soc"`
 
 	InputSteps       int `json:"input_steps"`
 	DroppedPastSteps int `json:"dropped_past_steps"`
@@ -112,8 +158,39 @@ type Plan struct {
 	FirstSlotStart time.Time `json:"first_slot_start"`
 	LastSlotEnd    time.Time `json:"last_slot_end"`
 
-	Warnings []string `json:"warnings,omitempty"`
+	// ZeroExchangeSteps and ZeroExchangeSlots count the steps and the
+	// written windows that use SELFCONSUME for zero exchange.
+	ZeroExchangeSteps int `json:"zero_exchange_steps"`
+	ZeroExchangeSlots int `json:"zero_exchange_slots"`
+	// ZeroExchangeDeclinedSteps counts the flagged steps written as
+	// TARGETSOC for a reason particular to the step (care hold, top hold,
+	// demotion). With a correct optimiser it stays at zero.
+	ZeroExchangeDeclinedSteps int `json:"zero_exchange_declined_steps"`
+	// ZeroExchangeDisabledReason is set when the schedule flags steps for
+	// zero exchange but this plan cannot use it at all.
+	ZeroExchangeDisabledReason string `json:"zero_exchange_disabled_reason,omitempty"`
+
+	Warnings []Warning `json:"warnings,omitempty"`
 }
+
+// Warning is one thing about a plan worth telling the operator.
+//
+// The same schedule is rebuilt into a plan every reevaluate_interval, and
+// several messages carry figures that drift as time passes: the power a
+// catch-up needs grows as the window runs out. Key names the condition
+// without those figures, so the service can report each condition once per
+// solve instead of once per cycle.
+type Warning struct {
+	Key     string
+	Message string
+}
+
+// String returns the message.
+func (w Warning) String() string { return w.Message }
+
+// MarshalJSON encodes the warning as its message, so /last-plan shows the
+// same list of strings it always has.
+func (w Warning) MarshalJSON() ([]byte, error) { return json.Marshal(w.Message) }
 
 // Build converts a schedule into a plan.
 //
@@ -151,15 +228,27 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 		return plan, errors.New("schedule has no step that ends in the future")
 	}
 
-	projected, warnings, err := project(steps, opt)
+	zeroExchange, reason := zeroExchangeGate(sch, opt)
+	plan.ZeroExchangeDisabledReason = reason
+
+	projected, warnings, err := project(steps, opt, zeroExchange)
 	if err != nil {
 		return plan, err
 	}
 	plan.Warnings = append(plan.Warnings, warnings...)
 	plan.Steps = projected
 	plan.ProjectedSteps = len(projected)
-	slots, truncated, packWarnings := pack(projected, maxSlots, opt.MergePowerToleranceKW)
+	for _, ps := range projected {
+		if ps.ZeroExchange {
+			plan.ZeroExchangeSteps++
+		}
+		if ps.ZeroExchangeDeclined != "" && ps.ZeroExchangeDeclined != DeclinedGated {
+			plan.ZeroExchangeDeclinedSteps++
+		}
+	}
+	slots, truncated, packWarnings, zeroExchangeSlots := pack(projected, maxSlots, opt.MergePowerToleranceKW)
 	plan.Slots = slots
+	plan.ZeroExchangeSlots = zeroExchangeSlots
 	plan.TruncatedSteps = truncated
 	plan.Warnings = append(plan.Warnings, packWarnings...)
 	if len(slots) == 0 {
@@ -175,6 +264,64 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 		}
 	}
 	return plan, nil
+}
+
+// zeroExchangeGate decides whether this plan may use SELFCONSUME for the
+// steps the optimiser flagged for zero exchange, and if not, why not.
+//
+// The flags are honoured whenever the schedule carries them: the optimiser
+// only publishes them when the battery's zero_exchange capability is on, so
+// that capability is the switch. A schedule without flags is not an error and
+// gives no reason.
+//
+// Inside a SELFCONSUME window the controller has no target and no maximum:
+// the battery follows the grid meter until the ESS minimum state of charge or
+// until it is full. So battery.max_soc must be 100, and the ESS floor must be
+// known and protect battery.min_soc. Anything uncertain disables zero
+// exchange for the plan, which is the behaviour from before it existed.
+func zeroExchangeGate(sch mimirheim.Schedule, opt Options) (bool, string) {
+	if !sch.ZeroExchangeCapable {
+		return false, ""
+	}
+	if opt.Battery.MaxSoc < 100 {
+		return false, fmt.Sprintf("battery.max_soc is %.1f%%, and a selfconsume window charges to full and cannot honour a lower maximum",
+			opt.Battery.MaxSoc)
+	}
+	if opt.EssMinSoc == nil {
+		return false, "the ESS minimum state of charge is unknown or ambiguous, and inside a selfconsume window it is the only floor"
+	}
+	if *opt.EssMinSoc < opt.Battery.MinSoc-opt.Policy.SocTolerancePct {
+		return false, fmt.Sprintf("the ESS minimum state of charge %.1f%% is below battery.min_soc %.1f%% (tolerance %.1f%%), and inside a selfconsume window it is the only floor",
+			*opt.EssMinSoc, opt.Battery.MinSoc, opt.Policy.SocTolerancePct)
+	}
+	return true, ""
+}
+
+// topHoldPct is the state of charge from which a battery counts as full for
+// the zero-exchange top-hold guard. battery.max_soc is 100 whenever zero
+// exchange is in use (see zeroExchangeGate).
+const topHoldPct = 100 - socHoldTolerance
+
+// isTopHold reports whether a flagged step must not self-consume because the
+// battery is, or is planned to be, full while idle or charging.
+//
+// A SELFCONSUME window drops the target, so a hold the optimiser planned at
+// the top would be drained by the house, and a full battery cannot absorb a
+// surplus anyway. The planned end is the optimiser's own state of charge when
+// it published one, which also catches a hold that is entered slightly low. A
+// discharge is never a top hold: it absorbs a surplus by discharging less.
+func isTopHold(ps ProjectedStep, s mimirheim.Step, effective time.Duration, opt Options) bool {
+	if ps.Intent != IntentIdle && ps.Intent != IntentCharge {
+		return false
+	}
+	if ps.SocStart >= topHoldPct {
+		return true
+	}
+	end, ok := s.PredictedSocPercent(opt.CapacityKWh)
+	if !ok {
+		end = ps.SocStart + socDelta(s.BatteryKW, effective, opt)
+	}
+	return end >= topHoldPct
 }
 
 // futureSteps drops the steps that are already over and returns the rest in
@@ -211,10 +358,115 @@ func reanchorLimit(opt Options) float64 {
 // maxReanchorPct bounds reanchorLimit. See the comment there.
 const maxReanchorPct = 5.0
 
+// maxActiveReanchorPct bounds the re-anchor of the step in progress more
+// tightly than reanchorLimit. Adopting the optimiser's end point there asks
+// the controller to recover the difference within the time left, so the
+// disagreement it may cover is kept to what whole-percent telemetry and the
+// optimiser's own rounding produce.
+const maxActiveReanchorPct = 2.0
+
+// activeReanchor sets the target of the step in progress to the optimiser's
+// predicted state of charge at the end of the step, when it has one and it
+// is close to the measured projection. It returns the disagreement between
+// the two, and whether there was a prediction to compare with.
+//
+// Without it the target of the step in progress is the measured state of
+// charge plus the planned power for the time left. The time left shrinks
+// every evaluation, so the target moves every minute whenever the battery
+// does not track the plan exactly - and with a state of charge reported in
+// whole percent it never does. Every move rewrites the active window, which
+// means deactivating it first, and every later window chained from it. The
+// optimiser's end point is constant for the whole solve, so the windows stay
+// put while the battery tracks the plan within the bound.
+//
+// The price is a change of meaning: the controller is asked to reach the
+// optimiser's end point, which may need more or less power than planned for
+// the time left. That catch-up is capped by BatteryChargeLimit and
+// BatteryDischargeLimit on the GX, and project records it in CatchUpKW once
+// the target has been through the min/max rule. A
+// prediction that would reverse the planned direction - charging in a step
+// planned as a discharge, or the other way round - is not adopted.
+func activeReanchor(ps *ProjectedStep, s mimirheim.Step, opt Options) (float64, bool) {
+	predicted, ok := s.PredictedSocPercent(opt.CapacityKWh)
+	if !ok || math.IsNaN(predicted) || math.IsInf(predicted, 0) {
+		return 0, false
+	}
+	drift := math.Abs(predicted - ps.SocEnd)
+	if drift > activeReanchorLimit(opt) {
+		return drift, true
+	}
+	switch {
+	case s.BatteryKW > 0 && predicted > ps.SocStart:
+		return drift, true
+	case s.BatteryKW < 0 && predicted < ps.SocStart:
+		return drift, true
+	}
+	ps.SocEnd = predicted
+	ps.Reanchored = true
+	return drift, true
+}
+
+// activeReanchorLimit is how far the optimiser's end point for the step in
+// progress may be from the measured projection and still be adopted.
+func activeReanchorLimit(opt Options) float64 {
+	return math.Min(reanchorLimit(opt), maxActiveReanchorPct)
+}
+
+// catchUpWarnMinRemaining is the time left in the step in progress below
+// which an unreachable catch-up is not reported: in the last minutes any
+// whole-percent gap needs more power than the battery has, and the next
+// step's window takes over shortly anyway.
+const catchUpWarnMinRemaining = 5 * time.Minute
+
+// catchUpWarning reports a re-anchored step in progress whose end point
+// needs more power than the battery may deliver in the time left. The
+// controller then runs at its limit and ends the window short of the target;
+// nothing else changes.
+func catchUpWarning(ps ProjectedStep, effective time.Duration, opt Options) (Warning, bool) {
+	if !ps.Reanchored || effective < catchUpWarnMinRemaining {
+		return Warning{}, false
+	}
+	limit := opt.Battery.MaxDischargeKW
+	if ps.CatchUpKW < 0 {
+		limit = opt.Battery.MaxChargeKW
+	}
+	if math.Abs(ps.CatchUpKW) <= limit+opt.Battery.PowerToleranceKW {
+		return Warning{}, false
+	}
+	end := ps.Start.Add(ps.Duration).UTC().Format(time.RFC3339)
+	return Warning{
+		Key: "catch_up|" + end,
+		Message: fmt.Sprintf("the window in progress needs %.1f kW to reach the optimiser's %.2f%% by %s, more than the %.1f kW allowed; it will end short of the target",
+			math.Abs(ps.CatchUpKW), ps.SocEnd, end, limit),
+	}, true
+}
+
+// catchUpKW converts a state of charge change over d into the average AC
+// battery power it takes, positive when discharging (the BatteryKW sign).
+func catchUpKW(deltaPct float64, d time.Duration, opt Options) float64 {
+	hours := d.Hours()
+	if hours <= 0 || opt.CapacityKWh <= 0 {
+		return 0
+	}
+	dcKW := deltaPct / 100 * opt.CapacityKWh / hours
+	if dcKW > 0 {
+		// Charging: the AC side supplies more than the cells take in.
+		if eff := opt.Battery.ChargeEfficiency; eff > 0 {
+			return -dcKW / eff
+		}
+		return -dcKW
+	}
+	// Discharging: the AC side receives less than the cells give up.
+	if eff := opt.Battery.DischargeEfficiency; eff > 0 {
+		return -dcKW * eff
+	}
+	return -dcKW
+}
+
 // project walks the horizon, integrating the battery power into a state of
 // charge trajectory and deciding the Victron window parameters per step.
-func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, error) {
-	var warnings []string
+func project(steps []mimirheim.Step, opt Options, zeroExchange bool) ([]ProjectedStep, []Warning, error) {
+	var warnings []Warning
 	out := make([]ProjectedStep, 0, len(steps))
 
 	soc := opt.StartSoc
@@ -234,7 +486,7 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 
 		// The step that contains now only counts for the part still ahead.
 		effective := s.Duration
-		if s.Start.Before(opt.Now) {
+		if !s.Start.After(opt.Now) {
 			ps.InProgress = true
 			effective = s.End().Sub(opt.Now)
 			if effective <= 0 {
@@ -254,6 +506,25 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 		}
 
 		ps.Intent = classify(s, opt)
+
+		// A step the optimiser flagged for zero exchange is decided here and
+		// only here: it self-consumes, or it is declined and executes the plan
+		// as a TARGETSOC window. See window.
+		flagged := s.ZeroExchangeEnforced()
+		if flagged {
+			switch {
+			case !zeroExchange:
+				ps.ZeroExchangeDeclined = DeclinedGated
+			case ps.InCareHold:
+				ps.ZeroExchangeDeclined = DeclinedCareHold
+			case isTopHold(ps, s, effective, opt):
+				ps.ZeroExchangeDeclined = DeclinedTopHold
+			default:
+				ps.ZeroExchange = true
+			}
+		}
+
+		drift, hasDrift := 0.0, false
 		if ps.Intent == IntentIdle {
 			// Below the deadband the power is optimiser noise, not a plan,
 			// so integrating it would make the target SOC of an idle window
@@ -277,21 +548,74 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 			ps.BatteryKW = 0
 			ps.SocEnd = soc
 			if predicted, ok := s.PredictedSocPercent(opt.CapacityKWh); ok {
-				drift := math.Abs(predicted - soc)
-				if drift > worstDrift {
-					worstDrift, worstDriftAt = drift, s.Start
-				}
+				drift, hasDrift = math.Abs(predicted-soc), true
 				if drift <= reanchorLimit(opt) {
 					ps.SocEnd = predicted
 				}
 			}
 		} else {
 			ps.SocEnd = soc + socDelta(s.BatteryKW, effective, opt)
+			if ps.InProgress && !ps.ZeroExchange {
+				// The window in progress has its own, tighter limit, so its
+				// disagreement is reported here rather than with the idle
+				// windows'.
+				if d, ok := activeReanchor(&ps, s, opt); ok {
+					if limit := activeReanchorLimit(opt); d > limit {
+						warnings = append(warnings, Warning{
+							Key: "active_drift|" + s.Start.UTC().Format(time.RFC3339),
+							Message: fmt.Sprintf(
+								"the optimiser's predicted state of charge at the end of the window in progress and this executor's projection disagree by %.2f%%, more than the %.1f%% allowed, so the window keeps the measured projection and its target moves as time passes; the battery is not following the plan",
+								d, limit),
+						})
+					}
+				}
+			}
 		}
 
 		// State of charge feasibility.
 		minSoc := opt.Battery.MinSoc - opt.Policy.SocTolerancePct
 		maxSoc := opt.Battery.MaxSoc + opt.Policy.SocTolerancePct
+
+		// A self-consuming battery stops where the hardware stops it: at the
+		// ESS minimum on the way down, and at full on the way up. Only in the
+		// direction of travel, though - a step that starts below the floor is
+		// never lifted to it, because nothing in a SELFCONSUME window charges
+		// the battery back up.
+		//
+		// If the step still leaves the allowed range, it is demoted and goes
+		// through the normal rules as a TARGETSOC window. Clamping it upwards
+		// as SELFCONSUME would project a recovery that would never happen.
+		//
+		// The physical projection is the planned power alone. An idle step's
+		// re-anchoring to the optimiser's state of charge stands for a target
+		// the controller drives towards; a SELFCONSUME window has none, so a
+		// prediction above the measured value is a recovery nothing performs.
+		if ps.ZeroExchange {
+			end, saturated := ps.SocEnd, false
+			if ps.Intent == IntentIdle {
+				end = soc
+			}
+			if floor := math.Min(ps.SocStart, *opt.EssMinSoc); end < floor {
+				end, saturated = floor, true
+			}
+			if end > 100 {
+				end, saturated = 100, true
+			}
+			if end < minSoc || end > maxSoc {
+				ps.ZeroExchange = false
+				ps.ZeroExchangeDeclined = DeclinedDemoted
+			} else {
+				ps.SocEnd, ps.Saturated = end, saturated
+			}
+		}
+
+		// Under zero exchange the measured state of charge leaves the
+		// optimiser's prediction by design, so those steps say nothing about
+		// whether the two models agree.
+		if hasDrift && !ps.ZeroExchange && drift > worstDrift {
+			worstDrift, worstDriftAt = drift, s.Start
+		}
+
 		if ps.SocEnd < minSoc || ps.SocEnd > maxSoc {
 			if !opt.Policy.ClampSoc {
 				return nil, warnings, fmt.Errorf(
@@ -299,13 +623,30 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 					s.Start.UTC().Format(time.RFC3339), ps.SocEnd, opt.Battery.MinSoc, opt.Battery.MaxSoc, opt.Policy.SocTolerancePct)
 			}
 			clamped := math.Min(math.Max(ps.SocEnd, opt.Battery.MinSoc), opt.Battery.MaxSoc)
-			warnings = append(warnings, fmt.Sprintf("clamped target soc at %s from %.2f%% to %.2f%%",
-				s.Start.UTC().Format(time.RFC3339), ps.SocEnd, clamped))
+			at := s.Start.UTC().Format(time.RFC3339)
+			// Clamped up and clamped down are different conditions.
+			side := "max"
+			if ps.SocEnd < minSoc {
+				side = "min"
+			}
+			warnings = append(warnings, Warning{
+				Key:     "clamped|" + side + "|" + at,
+				Message: fmt.Sprintf("clamped target soc at %s from %.2f%% to %.2f%%", at, ps.SocEnd, clamped),
+			})
 			ps.SocEnd = clamped
 			ps.Clamped = true
 		}
 		// Never write a target outside the physical range.
 		ps.SocEnd = math.Min(math.Max(ps.SocEnd, 0), 100)
+
+		// The catch-up is what it takes to reach the target that is
+		// actually written, so it is computed after every clamp.
+		if ps.Reanchored {
+			ps.CatchUpKW = catchUpKW(ps.SocEnd-ps.SocStart, effective, opt)
+			if w, ok := catchUpWarning(ps, effective, opt); ok {
+				warnings = append(warnings, w)
+			}
+		}
 
 		ps.Strategy, ps.Restrictions, ps.AllowGridFeedIn = window(ps, s, opt)
 
@@ -313,9 +654,14 @@ func project(steps []mimirheim.Step, opt Options) ([]ProjectedStep, []string, er
 		out = append(out, ps)
 	}
 	if limit := reanchorLimit(opt); worstDrift > limit {
-		warnings = append(warnings, fmt.Sprintf(
-			"the optimiser's predicted state of charge and this executor's projection disagree by %.2f%% at %s, more than the %.1f%% allowed, so idle windows keep the measured projection; check that victron.battery_capacity_kwh matches the capacity the optimiser models and that the efficiencies agree",
-			worstDrift, worstDriftAt.UTC().Format(time.RFC3339), limit))
+		// The worst step moves as the horizon advances, so the key is the
+		// condition alone.
+		warnings = append(warnings, Warning{
+			Key: "drift",
+			Message: fmt.Sprintf(
+				"the optimiser's predicted state of charge and this executor's projection disagree by %.2f%% at %s, more than the %.1f%% allowed, so idle windows keep the measured projection; check that victron.battery_capacity_kwh matches the capacity the optimiser models and that the efficiencies agree",
+				worstDrift, worstDriftAt.UTC().Format(time.RFC3339), limit),
+		})
 	}
 	return out, warnings, nil
 }
@@ -412,6 +758,22 @@ func classify(s mimirheim.Step, opt Options) Intent {
 // AllowGridFeedIn = false": on a PV system the same window often exports
 // solar surplus, and denying feed-in would make venus-dynamicess curtail the
 // PV. The battery is still kept out of the grid by the restriction bit.
+//
+// A step the optimiser made the battery the zero-exchange enforcer for is
+// decided before any of that, by project:
+//
+//   - ZeroExchange: a SELFCONSUME window. The ESS loop then holds the grid at
+//     its setpoint and the battery absorbs whatever the forecast got wrong.
+//     The flag outranks the intent: the intent is classified with this
+//     executor's idle threshold, the flag with the optimiser's own exchange
+//     epsilon, so a few tens of watts can make a flagged step look like an
+//     export. Feed-in follows default_allow_grid_feed_in rather than the
+//     step's tiny planned export, and the restrictions are the policy's own.
+//     A Multi RS ignores the restrictions in SELFCONSUME (dynamicess.py,
+//     MultiRsDevice.self_consume); they are written for other devices.
+//   - ZeroExchangeDeclined: TARGETSOC, always. A flagged step was meant to be
+//     enforced; when it is not, it executes the plan exactly, and
+//     idle_strategy is not consulted.
 func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, victron.Restrictions, bool) {
 	restrictions := victron.RestrictNone
 	if !opt.Policy.AllowGridCharge {
@@ -420,6 +782,10 @@ func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, 
 	if !opt.Policy.AllowBatteryExport {
 		restrictions |= victron.RestrictBatToGrid
 	}
+	if ps.ZeroExchange {
+		return victron.StrategySelfConsume, restrictions, opt.Policy.DefaultAllowGridFeedIn
+	}
+	declined := ps.ZeroExchangeDeclined != ""
 
 	feedIn := opt.Policy.DefaultAllowGridFeedIn || s.GridExport > opt.Policy.IdleThresholdKW
 
@@ -439,7 +805,7 @@ func window(ps ProjectedStep, s mimirheim.Step, opt Options) (victron.Strategy, 
 		// So the option applies only where the optimiser expressed no
 		// opinion. Where it published a state of charge for the step, that is
 		// an instruction, and TARGETSOC is what executes it.
-		if opt.Policy.IdleStrategy == "selfconsume" {
+		if opt.Policy.IdleStrategy == "selfconsume" && !declined {
 			if _, planned := s.PredictedSocPercent(opt.CapacityKWh); !planned {
 				strategy = victron.StrategySelfConsume
 			}
@@ -524,8 +890,17 @@ func flatHold(s ProjectedStep) bool {
 //
 // The same ramp is why a window with no battery power in it is not always
 // mergeable with the next one: see holdsItsSoc.
-func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victron.Slot, int, []string) {
-	var warnings []string
+//
+// Zero-exchange windows are the exception to all of that. In a SELFCONSUME
+// window the controller uses neither the power, nor the intent, nor the
+// target, so neighbouring zero-exchange steps merge whatever their power,
+// as long as the restrictions and feed-in agree. That keeps a long stretch of
+// varying planned power from spending one slot per step.
+//
+// The last return value counts the written windows that are zero-exchange
+// windows.
+func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victron.Slot, int, []Warning, int) {
+	var warnings []Warning
 	if powerTolerance < 0 {
 		powerTolerance = 0
 	}
@@ -545,6 +920,8 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 		careDwell  bool
 		socStart   float64
 		steps      int
+		zero       bool
+		reanchored bool
 	}
 	var groups []group
 	for _, s := range steps {
@@ -564,8 +941,19 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			if sameShape && g.holds && !g.flat && math.Abs(s.SocEnd-g.socStart) > socHoldTolerance {
 				sameShape = false
 			}
+			sameShape = sameShape && g.zero == s.ZeroExchange
+			// The re-anchored step in progress asks for its own end point by
+			// its own end. Merged with the next step, the controller would
+			// spread the catch-up over the longer window instead.
+			if g.reanchored || s.Reanchored {
+				sameShape = false
+			}
 			contiguous := !s.Start.After(g.end)
 			samePower := math.Abs(g.power-s.BatteryKW) <= powerTolerance
+			if g.zero && s.ZeroExchange {
+				sameShape = g.strategy == s.Strategy && g.restrict == s.Restrictions && g.feedIn == s.AllowGridFeedIn
+				samePower = true
+			}
 			if sameShape && contiguous && samePower {
 				g.end = s.End()
 				g.target = s.SocEnd
@@ -578,7 +966,8 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			strategy: s.Strategy, restrict: s.Restrictions, feedIn: s.AllowGridFeedIn,
 			power: s.BatteryKW, intent: s.Intent, holds: holdsItsSoc(s),
 			flat: flatHold(s), inCareHold: s.InCareHold, careDwell: s.CareDwell,
-			socStart: s.SocStart, steps: 1,
+			socStart: s.SocStart, steps: 1, zero: s.ZeroExchange,
+			reanchored: s.Reanchored,
 		})
 	}
 
@@ -587,21 +976,31 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 		for _, g := range groups[maxSlots:] {
 			truncated += g.steps
 		}
-		warnings = append(warnings, fmt.Sprintf(
-			"schedule needs %d windows but only %d slots are available; %d steps beyond %s were dropped and will be written on a later cycle",
-			len(groups), maxSlots, truncated, groups[maxSlots].start.UTC().Format(time.RFC3339)))
+		warnings = append(warnings, Warning{
+			Key: "truncated",
+			Message: fmt.Sprintf(
+				"schedule needs %d windows but only %d slots are available; %d steps beyond %s were dropped and will be written on a later cycle",
+				len(groups), maxSlots, truncated, groups[maxSlots].start.UTC().Format(time.RFC3339)),
+		})
 		groups = groups[:maxSlots]
 	}
 
+	zeroSlots := 0
 	slots := make([]victron.Slot, 0, len(groups))
 	for _, g := range groups {
+		if g.zero {
+			zeroSlots++
+		}
 		target := g.target
 		if target < minWritableTargetSoc {
 			// venus-dynamicess treats TargetSoc <= 0 as "not set" and falls
 			// back to the legacy /Soc value, so a zero target can never be
 			// written.
-			warnings = append(warnings, fmt.Sprintf("raised target soc of the window at %s from %.2f%% to %.2f%%",
-				g.start.UTC().Format(time.RFC3339), target, minWritableTargetSoc))
+			at := g.start.UTC().Format(time.RFC3339)
+			warnings = append(warnings, Warning{
+				Key:     "raised|" + at,
+				Message: fmt.Sprintf("raised target soc of the window at %s from %.2f%% to %.2f%%", at, target, minWritableTargetSoc),
+			})
 			target = minWritableTargetSoc
 		}
 		slots = append(slots, victron.Slot{
@@ -614,7 +1013,7 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			Flags:           victron.FlagNone,
 		})
 	}
-	return slots, truncated, warnings
+	return slots, truncated, warnings, zeroSlots
 }
 
 // minWritableTargetSoc is the lowest target SOC that venus-dynamicess still

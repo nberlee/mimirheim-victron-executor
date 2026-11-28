@@ -610,7 +610,7 @@ func TestADisagreeingCapacityIsReported(t *testing.T) {
 	}
 	found := false
 	for _, w := range plan.Warnings {
-		if strings.Contains(w, "battery_capacity_kwh") {
+		if strings.Contains(w.Message, "battery_capacity_kwh") {
 			found = true
 		}
 	}
@@ -888,5 +888,34 @@ func TestAZeroLengthTouchKeepsItsBoundary(t *testing.T) {
 	if plan.Slots[0].TargetSoc < target-1e-9 {
 		t.Errorf("the touch window targets %.4f%%, below the %.1f%% it was constrained to",
 			plan.Slots[0].TargetSoc, target)
+	}
+}
+
+// TestClampKeysSeparateTheTwoLimits: a step clamped at the maximum and the
+// same step clamped at the minimum are different conditions, so a later
+// cycle of the same solve that hits the other limit is reported again.
+func TestClampKeysSeparateTheTwoLimits(t *testing.T) {
+	clampKey := func(startSoc float64, kw float64) string {
+		t.Helper()
+		opt := baseOptions()
+		opt.StartSoc = startSoc
+		opt.Policy.ClampSoc = true
+		plan, err := Build(steps(time.Hour, kw, kw), opt)
+		if err != nil {
+			t.Fatalf("build: %v", err)
+		}
+		for _, w := range plan.Warnings {
+			if strings.HasPrefix(w.Message, "clamped target soc at "+testNow.UTC().Format(time.RFC3339)) {
+				return w.Key
+			}
+		}
+		t.Fatalf("no clamp warning for the first step: %v", plan.Warnings)
+		return ""
+	}
+	opt := baseOptions()
+	up := clampKey(opt.Battery.MaxSoc-5, -15)
+	down := clampKey(opt.Battery.MinSoc+5, 15)
+	if up == down {
+		t.Errorf("both clamps have key %q", up)
 	}
 }

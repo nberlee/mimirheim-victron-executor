@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ErrUnavailable is returned when a path exists but currently has no valid
@@ -45,6 +46,9 @@ type Bus interface {
 	// /Settings/DynamicEss/Schedule). Victron's localsettings implements this
 	// as GetValue on the group object.
 	GetTree(ctx context.Context, service, path string) (map[string]Value, error)
+	// ListServices returns the names of the services on the bus that start
+	// with prefix, sorted.
+	ListServices(ctx context.Context, prefix string) ([]string, error)
 	// Writable reports whether SetValue actually reaches the bus. It is false
 	// for the dry-run bus.
 	Writable() bool
@@ -141,14 +145,79 @@ func (c *Client) ReadActualSoc(ctx context.Context) (float64, bool, error) {
 	return f, true, nil
 }
 
-// ReadActiveSocLimit returns the minimum state of charge the ESS is currently
-// enforcing, as published by the BatteryLife delegate on the system service.
+// ReadEssMinimumSoc returns the minimum state of charge the ESS enforces on
+// the device venus-dynamicess drives.
 //
-// venus-dynamicess uses this value as its own floor, so a plan that aims
-// below it will simply not be executed. The executor only reads it, to be
-// able to warn about that.
-func (c *Client) ReadActiveSocLimit(ctx context.Context) (float64, bool, error) {
-	v, err := c.bus.GetValue(ctx, c.socService, PathActiveSocLimit)
+// It matters in two places. venus-dynamicess will not discharge below it in
+// any window, which the service warns about; and inside a SELFCONSUME window
+// it is the only floor there is, because the controller then has no target at
+// all. The second use is why an uncertain answer is reported as unknown
+// rather than guessed.
+//
+// venus-dynamicess picks the connected device with the lowest DeviceInstance
+// and publishes that device's floor as /DynamicEss/MinimumSoc, but only while
+// it is active. Without it the selected device is unknown, and every floor it
+// could have must agree:
+//
+//   - /Control/ActiveSocLimit on the system service, the floor of a VE.Bus
+//     system (BatteryLife). It is empty on a Multi RS system.
+//   - /Settings/Ess/MinimumSocLimit on each com.victronenergy.acsystem
+//     service, the Multi RS devices venus-dynamicess drives. Each of them
+//     could be the selected device, so one whose floor cannot be read makes
+//     the answer unknown.
+//
+// Disagreement, for instance VE.Bus against Multi RS, means it cannot be told
+// which one applies, and the answer is unknown.
+func (c *Client) ReadEssMinimumSoc(ctx context.Context) (float64, bool, error) {
+	// Both system paths live on the system service, whatever service the
+	// measured state of charge is configured to come from.
+	if f, ok, err := c.readSocLimit(ctx, DefaultSystemService, PathDynamicEssMinimumSoc); err != nil {
+		return 0, false, err
+	} else if ok {
+		return f, true, nil
+	}
+
+	var candidates []float64
+	if f, ok, err := c.readSocLimit(ctx, DefaultSystemService, PathActiveSocLimit); err != nil {
+		return 0, false, err
+	} else if ok {
+		candidates = append(candidates, f)
+	}
+	services, err := c.bus.ListServices(ctx, AcSystemServicePrefix)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, svc := range services {
+		f, ok, err := c.readSocLimit(ctx, svc, PathEssMinimumSocLimit)
+		if err != nil {
+			return 0, false, err
+		}
+		if !ok {
+			// This device may be the one Dynamic ESS drives, and its floor
+			// cannot be read: the floor is unknown, not the others' value.
+			return 0, false, nil
+		}
+		candidates = append(candidates, f)
+	}
+	if len(candidates) == 0 {
+		return 0, false, nil
+	}
+	for _, f := range candidates[1:] {
+		if math.Abs(f-candidates[0]) > essFloorAgreement {
+			return 0, false, nil
+		}
+	}
+	return candidates[0], true, nil
+}
+
+// essFloorAgreement is how far two candidate ESS floors may differ and still
+// count as the same floor.
+const essFloorAgreement = 0.01
+
+// readSocLimit reads one state of charge limit. A missing, invalid or
+// out-of-range value is reported as not available, not as an error.
+func (c *Client) readSocLimit(ctx context.Context, service, path string) (float64, bool, error) {
+	v, err := c.bus.GetValue(ctx, service, path)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNoSuchPath) {
 			return 0, false, nil
@@ -156,7 +225,7 @@ func (c *Client) ReadActiveSocLimit(ctx context.Context) (float64, bool, error) 
 		return 0, false, err
 	}
 	f, ok := v.AsFloat()
-	if !ok || f < 0 || f > 100 {
+	if !ok || math.IsNaN(f) || f < 0 || f > 100 {
 		return 0, false, nil
 	}
 	return f, true, nil

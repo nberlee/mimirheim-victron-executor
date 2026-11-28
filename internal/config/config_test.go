@@ -11,6 +11,8 @@ mqtt:
   broker: "tcp://broker.example:1883"
 victron:
   battery_capacity_kwh: 32.0
+  grid_import_limit_kw: 17.25
+  grid_export_limit_kw: 17.25
 battery:
   max_charge_kw: 15.0
   max_discharge_kw: 15.0
@@ -61,7 +63,7 @@ func TestParseDurations(t *testing.T) {
 }
 
 func TestSystemEfficiencyAcceptsPercent(t *testing.T) {
-	cfg, err := Parse(doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  system_efficiency: 88.0\n", batteryOK, stateOK))
+	cfg, err := Parse(doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n  system_efficiency: 88.0\n", batteryOK, stateOK))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -73,7 +75,7 @@ func TestSystemEfficiencyAcceptsPercent(t *testing.T) {
 // The sections a valid document needs. Cases replace the one they test.
 const (
 	mqttOK    = "mqtt:\n  broker: \"tcp://broker.example:1883\"\n"
-	victronOK = "victron:\n  battery_capacity_kwh: 32.0\n"
+	victronOK = "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n"
 	batteryOK = "battery:\n  max_charge_kw: 15.0\n  max_discharge_kw: 15.0\n"
 	stateOK   = "state:\n  path: /data/mimirheim-victron-executor/state.json\n"
 )
@@ -103,7 +105,7 @@ func TestValidationErrors(t *testing.T) {
 		},
 		{
 			name: "efficiency out of range",
-			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  system_efficiency: 0.2\n", batteryOK, stateOK),
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n  system_efficiency: 0.2\n", batteryOK, stateOK),
 			want: "victron.system_efficiency",
 		},
 		{
@@ -132,13 +134,23 @@ func TestValidationErrors(t *testing.T) {
 			want: "policy.idle_strategy",
 		},
 		{
+			name: "grid limits missing",
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n", batteryOK, stateOK),
+			want: "victron.grid_export_limit_kw is required",
+		},
+		{
+			name: "negative grid limit",
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: -1\n  grid_export_limit_kw: 17.25\n", batteryOK, stateOK),
+			want: "victron.grid_import_limit_kw must be between 0 and 9999.9",
+		},
+		{
 			name: "vrm fallback mode",
-			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  fallback_mode: 1\n", batteryOK, stateOK),
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n  fallback_mode: 1\n", batteryOK, stateOK),
 			want: "victron.fallback_mode",
 		},
 		{
 			name: "too many slots",
-			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  max_slots: 96\n", batteryOK, stateOK),
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n  max_slots: 96\n", batteryOK, stateOK),
 			want: "victron.max_slots",
 		},
 		{
@@ -158,7 +170,7 @@ func TestValidationErrors(t *testing.T) {
 		},
 		{
 			name: "unknown field",
-			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  wishful_thinking: true\n", batteryOK, stateOK),
+			yaml: doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 17.25\n  wishful_thinking: true\n", batteryOK, stateOK),
 			want: "field wishful_thinking not found",
 		},
 		{
@@ -213,6 +225,7 @@ func TestNonFiniteNumbersAreRejected(t *testing.T) {
 	// turn the correlation check into a no-op.
 	for _, tc := range []struct{ name, yaml, want string }{
 		{"nan capacity", "victron:\n  battery_capacity_kwh: .nan\n", "victron.battery_capacity_kwh"},
+		{"nan grid limit", "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: .nan\n  grid_export_limit_kw: 17.25\n", "victron.grid_import_limit_kw"},
 		{"inf charge power", "battery:\n  max_charge_kw: .inf\n  max_discharge_kw: 5.0\n", "battery.max_charge_kw"},
 		{"nan idle threshold", "policy:\n  idle_threshold_kw: .nan\n", "policy.idle_threshold_kw"},
 	} {
@@ -231,5 +244,17 @@ func TestNonFiniteNumbersAreRejected(t *testing.T) {
 				t.Fatalf("error = %v, want a complaint about %s", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestGridLimitZeroIsExplicit: 0 is a valid grid limit (no export), unlike an
+// omitted key.
+func TestGridLimitZeroIsExplicit(t *testing.T) {
+	cfg, err := Parse(doc(mqttOK, "victron:\n  battery_capacity_kwh: 32.0\n  grid_import_limit_kw: 17.25\n  grid_export_limit_kw: 0\n", batteryOK, stateOK))
+	if err != nil {
+		t.Fatalf("explicit zero export limit rejected: %v", err)
+	}
+	if cfg.Victron.GridExportLimitKW == nil || *cfg.Victron.GridExportLimitKW != 0 {
+		t.Errorf("grid_export_limit_kw = %v, want an explicit 0", cfg.Victron.GridExportLimitKW)
 	}
 }

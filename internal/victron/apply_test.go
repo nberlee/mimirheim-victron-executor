@@ -783,3 +783,60 @@ func TestWritingSlotsInLocalModeIsReportedAsImmediate(t *testing.T) {
 		t.Error("with the mode off nothing takes effect")
 	}
 }
+
+// TestApplyWritesGridLimits: the grid limits are written and read back,
+// including an explicit 0 that replaces an earlier positive limit. Left at
+// their -1 default, venus-dynamicess on a Multi RS raises a TypeError in
+// every window that has to clamp its grid setpoint.
+func TestApplyWritesGridLimits(t *testing.T) {
+	f := NewFakeBus()
+	seedRegisteredSettings(f, DefaultSettingsService, MaxSlots)
+	f.Seed(DefaultSettingsService, PathGridImportLimit, Float(-1))
+	f.Seed(DefaultSettingsService, PathGridExportLimit, Float(5))
+	c := NewClient(f, "", "", "")
+	imp, exp := 17.25, 0.0
+
+	res, err := c.Apply(context.Background(), ApplyInput{
+		Slots:              twoSlots(),
+		BatteryCapacityKWh: 32,
+		GridImportLimitKW:  &imp,
+		GridExportLimitKW:  &exp,
+		MaxSlots:           MaxSlots,
+	}, testLogger())
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !res.Verified {
+		t.Error("not verified")
+	}
+	for path, want := range map[string]float64{PathGridImportLimit: 17.25, PathGridExportLimit: 0} {
+		v, err := f.GetValue(context.Background(), DefaultSettingsService, path)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if got, _ := v.AsFloat(); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+
+	// Without a limit nothing is written to the path.
+	f2 := NewFakeBus()
+	seedRegisteredSettings(f2, DefaultSettingsService, MaxSlots)
+	if _, err := NewClient(f2, "", "", "").Apply(context.Background(), ApplyInput{
+		Slots: twoSlots(), BatteryCapacityKWh: 32, MaxSlots: MaxSlots,
+	}, testLogger()); err != nil {
+		t.Fatalf("apply without limits: %v", err)
+	}
+	for _, p := range f2.WritePaths() {
+		if p == PathGridImportLimit || p == PathGridExportLimit {
+			t.Errorf("%s written without a configured limit", p)
+		}
+	}
+
+	tooHigh := 10000.0
+	if _, err := c.Apply(context.Background(), ApplyInput{
+		Slots: twoSlots(), BatteryCapacityKWh: 32, GridExportLimitKW: &tooHigh, MaxSlots: MaxSlots,
+	}, testLogger()); err == nil {
+		t.Error("a grid limit above what Dynamic ESS accepts was not refused")
+	}
+}

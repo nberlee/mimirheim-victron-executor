@@ -73,7 +73,18 @@ type Step struct {
 	// can keep trickling in while the battery is being held, and the steps
 	// look like any other stretch of near-zero power.
 	CareTargetKWh *float64
+	// ZeroExchange is the battery's zero_exchange_active flag for this step:
+	// true when the optimiser chose the home battery as the closed-loop
+	// enforcer of a step planned at (near) zero grid exchange. It is nil when
+	// the payload does not carry the flag - the generic format, a battery
+	// without the zero-exchange capability, or an older Mimirheim - and the
+	// executor then behaves exactly as it did before the flag existed.
+	ZeroExchange *bool
 }
+
+// ZeroExchangeEnforced reports whether the optimiser asked the battery to
+// hold the grid exchange at zero in this step.
+func (s Step) ZeroExchangeEnforced() bool { return s.ZeroExchange != nil && *s.ZeroExchange }
 
 // BatteryExportKW returns how much of the grid export in this step can only
 // come from the battery.
@@ -169,6 +180,10 @@ type Schedule struct {
 	TimeSource string
 	// SolveTimeSource documents where SolveTime came from.
 	SolveTimeSource string
+	// ZeroExchangeCapable reports whether any step carries a non-null
+	// zero_exchange_active flag for the battery, i.e. whether the optimiser
+	// has the battery's zero-exchange capability switched on at all.
+	ZeroExchangeCapable bool
 }
 
 // Payload shape names reported in Schedule.Format.

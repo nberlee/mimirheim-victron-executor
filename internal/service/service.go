@@ -75,6 +75,20 @@ type Service struct {
 	lastUnusable     string
 	lastFallback     string
 	lastSocLimitWarn string
+	// lastZeroExchangeNote deduplicates the zero-exchange notes per solve,
+	// because the same plan is rebuilt every reevaluate_interval.
+	lastZeroExchangeNote string
+	// warnedSolve and warnedKeys deduplicate the plan warnings the same way:
+	// each warning key is logged once per solve.
+	warnedSolve time.Time
+	warnedKeys  map[string]bool
+	// loggedApply is the solve whose apply was last logged at Info. It is
+	// cleared by every cycle that does not end in a successful apply, so the
+	// first apply after a failure or a fallback is always logged.
+	loggedApply time.Time
+	// overrideLogged is set while the manual override is active and has
+	// been reported.
+	overrideLogged bool
 
 	// applyMu is held for a whole evaluation, including the D-Bus writes.
 	// The HTTP override handler takes it too, so that its 200 response means
@@ -96,7 +110,7 @@ type VictronClient interface {
 	Live() bool
 	ReadActualSoc(ctx context.Context) (float64, bool, error)
 	ReadMode(ctx context.Context) (victron.Mode, bool, error)
-	ReadActiveSocLimit(ctx context.Context) (float64, bool, error)
+	ReadEssMinimumSoc(ctx context.Context) (float64, bool, error)
 	Apply(ctx context.Context, in victron.ApplyInput, log *slog.Logger) (victron.ApplyResult, error)
 	DisableDynamicEss(ctx context.Context, opts victron.DisableOptions) (bool, error)
 }
@@ -231,6 +245,14 @@ func (s *Service) evaluate(parent context.Context) {
 	now := s.now()
 	st := s.store.Get()
 
+	// Only a successful apply sets this again, so any cycle that ends some
+	// other way makes the next apply log at Info.
+	loggedApply := s.loggedApply
+	s.loggedApply = time.Time{}
+
+	if !st.OverrideDisabled {
+		s.overrideLogged = false
+	}
 	if st.OverrideDisabled {
 		unaccounted := st.WriteInFlight != nil
 		s.setStatus(func(x *Status) {
@@ -257,7 +279,11 @@ func (s *Service) evaluate(parent context.Context) {
 			s.log.Error("manual override is active while an earlier write was never accounted for; switch Dynamic ESS off by hand or clear the override",
 				"write_began", st.WriteInFlight.UTC().Format(time.RFC3339))
 		}
-		s.log.Info("evaluation skipped: manual override is active")
+		if !s.overrideLogged {
+			// Once per override: it is re-checked every cycle.
+			s.overrideLogged = true
+			s.log.Info("evaluation skipped: manual override is active")
+		}
 		return
 	}
 
@@ -312,6 +338,10 @@ func (s *Service) evaluate(parent context.Context) {
 		return
 	}
 
+	// The ESS floor is read before the conversion: inside a SELFCONSUME
+	// window it is the only floor, so zero exchange depends on it.
+	essMinSoc := s.readEssMinimumSoc(ctx)
+
 	plan, err := scheduler.Build(sch, scheduler.Options{
 		Now:                   now,
 		StartSoc:              startSoc,
@@ -321,13 +351,15 @@ func (s *Service) evaluate(parent context.Context) {
 		Policy:                s.cfg.Policy,
 		MaxSlots:              s.cfg.Victron.MaxSlots,
 		MergePowerToleranceKW: s.cfg.Battery.PowerToleranceKW / 2,
+		EssMinSoc:             essMinSoc,
 	})
 	if err != nil {
 		s.handleUnusable(ctx, now, policy.Reject(policy.ReasonConversion, "%s", err))
 		return
 	}
 
-	s.warnBelowActiveSocLimit(ctx, plan)
+	s.warnBelowActiveSocLimit(plan, essMinSoc)
+	s.noteZeroExchange(sch, plan)
 
 	// Record before writing, not after.
 	//
@@ -383,6 +415,8 @@ func (s *Service) evaluate(parent context.Context) {
 		SystemEfficiencyPercent: s.cfg.SystemEfficiencyPercent(),
 		BatteryChargeLimitKW:    s.batteryLimit(s.cfg.Battery.MaxChargeKW),
 		BatteryDischargeLimitKW: s.batteryLimit(s.cfg.Battery.MaxDischargeKW),
+		GridImportLimitKW:       s.cfg.Victron.GridImportLimitKW,
+		GridExportLimitKW:       s.cfg.Victron.GridExportLimitKW,
 		SetLocalMode:            s.cfg.Victron.SetModeWhenValid,
 		TakeOverVRMMode:         s.cfg.Victron.TakeOverVRMMode,
 		QuiesceMode:             s.cfg.Victron.QuiesceModeDuringWrite,
@@ -461,8 +495,22 @@ func (s *Service) evaluate(parent context.Context) {
 		x.Verified = res.Verified
 	})
 
-	// One line per application, with everything needed to audit it later.
-	s.log.Info("schedule applied",
+	// One line per apply that changed something, with everything needed to
+	// audit it later. The same plan is re-applied every reevaluate_interval,
+	// and a line per idle cycle filled the GX's 100 kB log in about an hour;
+	// those go to Debug, and /state still shows the latest cycle.
+	level := slog.LevelDebug
+	// Writes also counts the system settings (capacity, efficiency, power
+	// limits), which can change without any slot or the mode changing.
+	if res.SlotsWritten > 0 || res.SlotsCleared > 0 || res.ModeWritten || res.Writes > 0 || !sch.SolveTime.Equal(loggedApply) {
+		level = slog.LevelInfo
+	}
+	if stateSaved {
+		// A schedule that could not be recorded was undone, so the next
+		// apply is a recovery and is logged at Info.
+		s.loggedApply = sch.SolveTime
+	}
+	s.log.Log(ctx, level, "schedule applied",
 		"solve_time_utc", sch.SolveTime.Format(time.RFC3339),
 		"solve_status", sch.SolveStatus,
 		"schedule_age", now.Sub(sch.SolveTime).Round(time.Second).String(),
@@ -471,6 +519,7 @@ func (s *Service) evaluate(parent context.Context) {
 		"input_steps", plan.InputSteps,
 		"dropped_past_steps", plan.DroppedPastSteps,
 		"slots", len(plan.Slots),
+		"zero_exchange_slots", plan.ZeroExchangeSlots,
 		"slots_written", res.SlotsWritten,
 		"slots_cleared", res.SlotsCleared,
 		"slots_skipped", res.SlotsSkipped,
@@ -484,8 +533,27 @@ func (s *Service) evaluate(parent context.Context) {
 		"took_effect_immediately", res.TookEffectImmediately,
 		"verified", res.Verified,
 		"dry_run", res.DryRun)
-	for _, w := range plan.Warnings {
-		s.log.Warn("plan warning", "warning", w)
+	s.logPlanWarnings(sch.SolveTime, plan.Warnings)
+}
+
+// logPlanWarnings logs each plan warning once per solve.
+//
+// The plan is rebuilt from the same solve every reevaluate_interval, so a
+// warning that holds for one cycle usually holds for the rest of the solve,
+// often with a figure that changes every minute. The key, not the message,
+// decides whether it has been reported. /last-plan always shows the current
+// messages.
+func (s *Service) logPlanWarnings(solve time.Time, warnings []scheduler.Warning) {
+	if !solve.Equal(s.warnedSolve) || s.warnedKeys == nil {
+		s.warnedSolve = solve
+		s.warnedKeys = map[string]bool{}
+	}
+	for _, w := range warnings {
+		if s.warnedKeys[w.Key] {
+			continue
+		}
+		s.warnedKeys[w.Key] = true
+		s.log.Warn("plan warning", "warning", w.Message)
 	}
 }
 
@@ -839,20 +907,75 @@ func (s *Service) startSoc(ctx context.Context, sch mimirheim.Schedule) (float64
 	return 0, "", false
 }
 
+// readEssMinimumSoc returns the ESS minimum state of charge, or nil when it
+// cannot be established.
+func (s *Service) readEssMinimumSoc(ctx context.Context) *float64 {
+	v, ok, err := s.victron.ReadEssMinimumSoc(ctx)
+	if err != nil {
+		s.log.Debug("reading the ESS minimum state of charge failed", "error", err)
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+// noteZeroExchange logs, once per solve, why the zero-exchange flags in a
+// schedule are not used for a plan, and how many flagged steps were declined. A declined step
+// means the optimiser and this executor disagree about which steps may
+// self-consume; with a correct optimiser it does not happen.
+func (s *Service) noteZeroExchange(sch mimirheim.Schedule, plan scheduler.Plan) {
+	key := fmt.Sprintf("%s|%s|%d", sch.SolveTime.Format(time.RFC3339Nano), plan.ZeroExchangeDisabledReason, plan.ZeroExchangeDeclinedSteps)
+	if key == s.lastZeroExchangeNote {
+		return
+	}
+	s.lastZeroExchangeNote = key
+	if plan.ZeroExchangeDisabledReason != "" {
+		s.log.Warn("the schedule flags steps for zero exchange, but this plan does not use them",
+			"reason", plan.ZeroExchangeDisabledReason,
+			"solve_time_utc", sch.SolveTime.Format(time.RFC3339))
+	}
+	if plan.ZeroExchangeDeclinedSteps > 0 {
+		reasons := map[string]int{}
+		for _, st := range plan.Steps {
+			if st.ZeroExchangeDeclined != "" && st.ZeroExchangeDeclined != scheduler.DeclinedGated {
+				reasons[st.ZeroExchangeDeclined]++
+			}
+		}
+		s.log.Warn("steps the optimiser flagged for zero exchange are written as targetsoc; the optimiser and this executor disagree about where the battery may self-consume",
+			"declined_steps", plan.ZeroExchangeDeclinedSteps,
+			"care_hold", reasons[scheduler.DeclinedCareHold],
+			"top_hold", reasons[scheduler.DeclinedTopHold],
+			"demoted", reasons[scheduler.DeclinedDemoted],
+			"solve_time_utc", sch.SolveTime.Format(time.RFC3339))
+	}
+}
+
 // warnBelowActiveSocLimit warns when the plan aims below the minimum state of
 // charge the ESS is enforcing.
 //
 // venus-dynamicess will not discharge below max(target soc, active soc
 // limit), so such a window silently does less than the optimiser planned.
 // This is a warning, not a rejection: the limit is owned by ESS and
-// BatteryLife, and respecting it is correct behaviour.
-func (s *Service) warnBelowActiveSocLimit(ctx context.Context, plan scheduler.Plan) {
-	limit, ok, err := s.victron.ReadActiveSocLimit(ctx)
-	if err != nil || !ok {
+// BatteryLife, and respecting it is correct behaviour. A SELFCONSUME window
+// has no target the controller follows, so it is skipped.
+// socLimitWarnTolerance is how far below the ESS floor a target may be before
+// warnBelowActiveSocLimit warns, in percent.
+const socLimitWarnTolerance = 0.01
+
+func (s *Service) warnBelowActiveSocLimit(plan scheduler.Plan, essMinSoc *float64) {
+	if essMinSoc == nil {
 		return
 	}
+	limit := *essMinSoc
 	for _, slot := range plan.Slots {
-		if slot.TargetSoc < limit {
+		if slot.Strategy == victron.StrategySelfConsume {
+			continue
+		}
+		// The tolerance absorbs floating-point noise: a target computed
+		// as 39.999999999999986 against a floor of 40 is the floor.
+		if slot.TargetSoc < limit-socLimitWarnTolerance {
 			// Once per change: the same plan is re-applied every cycle.
 			key := fmt.Sprintf("%.2f<%.2f", slot.TargetSoc, limit)
 			if s.lastSocLimitWarn != key {

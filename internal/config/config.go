@@ -120,6 +120,16 @@ type Victron struct {
 	// localsettings registers the default as -1. On a system where nothing
 	// ever set them, scheduled charging is silently capped at about 1 kW.
 	WriteBatteryLimits bool `yaml:"write_battery_limits"`
+	// GridImportLimitKW and GridExportLimitKW are written to
+	// /Settings/DynamicEss/GridImportLimit and GridExportLimit: the grid
+	// connection, in kW. Both are required. localsettings registers -1
+	// ("not set"), and on a Multi RS venus-dynamicess then raises a
+	// TypeError in every window that has to clamp its grid setpoint and
+	// falls back to self-consumption instead of executing the window.
+	//
+	// 0 is a valid limit (no import, or no export); an omitted key is not.
+	GridImportLimitKW *float64 `yaml:"grid_import_limit_kw"`
+	GridExportLimitKW *float64 `yaml:"grid_export_limit_kw"`
 	// DisableOnPartialWrite switches Dynamic ESS off when a write fails after
 	// it has already changed something. The schedule on the GX is then a
 	// mixture of the new plan, one deactivated window and the old plan, which
@@ -409,6 +419,17 @@ func (c *Config) Validate() error {
 	if eff := c.SystemEfficiencyPercent(); eff < 50 || eff > 100 {
 		add("victron.system_efficiency %.4g is out of range: use a fraction between 0.5 and 1.0 or a percentage between 50 and 100",
 			c.Victron.SystemEfficiency)
+	}
+	for name, v := range map[string]*float64{
+		"victron.grid_import_limit_kw": c.Victron.GridImportLimitKW,
+		"victron.grid_export_limit_kw": c.Victron.GridExportLimitKW,
+	} {
+		switch {
+		case v == nil:
+			add("%s is required: the grid connection in kW (0 for none). Unset, Dynamic ESS on a Multi RS fails in every window that has to limit its grid setpoint", name)
+		case math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v > 9999.9:
+			add("%s must be between 0 and 9999.9 kW, got %v", name, *v)
+		}
 	}
 	if c.Victron.FallbackMode != 0 && c.Victron.FallbackMode != -1 {
 		add("victron.fallback_mode must be 0 (write mode off) or -1 (leave the mode alone); VRM modes are never written")

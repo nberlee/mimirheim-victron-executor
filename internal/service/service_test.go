@@ -45,6 +45,10 @@ type fakeVictron struct {
 	disableOverrideVRM bool
 	disableCtxErr      error
 	disableErr         error
+	// unchangedAfterFirst makes every apply after the first report that all
+	// slots already matched, the way a real re-apply of the same plan does.
+	unchangedAfterFirst bool
+	successfulApplies   int
 }
 
 func (f *fakeVictron) Live() bool { return f.live }
@@ -61,7 +65,7 @@ func (f *fakeVictron) ReadMode(context.Context) (victron.Mode, bool, error) {
 	return f.mode, true, nil
 }
 
-func (f *fakeVictron) ReadActiveSocLimit(context.Context) (float64, bool, error) {
+func (f *fakeVictron) ReadEssMinimumSoc(context.Context) (float64, bool, error) {
 	return f.activeLimit, f.activeOK, nil
 }
 
@@ -90,10 +94,15 @@ func (f *fakeVictron) Apply(_ context.Context, in victron.ApplyInput, _ *slog.Lo
 		written = true
 		f.mode = victron.ModeLocal
 	}
-	return victron.ApplyResult{
+	res := victron.ApplyResult{
 		ModeBefore: before, ModeBeforeOK: true, ModeAfter: after, ModeWritten: written,
 		SlotsWritten: len(in.Slots), Writes: f.writes, Verified: f.live, DryRun: !f.live,
-	}, nil
+	}
+	if f.unchangedAfterFirst && f.successfulApplies > 0 {
+		res.SlotsWritten, res.SlotsSkipped = 0, len(in.Slots)
+	}
+	f.successfulApplies++
+	return res, nil
 }
 
 func (f *fakeVictron) DisableDynamicEss(ctx context.Context, opts victron.DisableOptions) (bool, error) {
@@ -119,6 +128,9 @@ func testService(t *testing.T, now time.Time, vc VictronClient) (*Service, *stat
 	cfg := config.Default()
 	cfg.MQTT.Broker = "tcp://broker.example:1883"
 	cfg.Victron.BatteryCapacityKWh = 32
+	gridLimit := 17.25
+	cfg.Victron.GridImportLimitKW = &gridLimit
+	cfg.Victron.GridExportLimitKW = &gridLimit
 	cfg.Victron.DryRun = !vc.Live()
 	cfg.Battery.MaxChargeKW = 15
 	cfg.Battery.MaxDischargeKW = 15

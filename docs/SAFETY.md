@@ -92,8 +92,7 @@ Three system settings are kept in step with the configuration, because leaving t
 
 - `/Settings/DynamicEss/BatteryCapacity` and `/Settings/DynamicEss/SystemEfficiency`, which the controller uses for its own rate calculation. The efficiency is a percentage in the range 50 to 100, not a fraction; the configuration accepts either and converts.
 - `/Settings/DynamicEss/BatteryChargeLimit` and `BatteryDischargeLimit` (`victron.write_battery_limits`, on by default). The controller caps the rate it computes with `min(chargerate, limit * 1000 * efficiency)` and treats only a null value as "no limit", while `localsettings` registers the default as `-1`. On a system where nothing ever set them, that `min()` caps the rate at a negative number and the caller takes its absolute value, so scheduled charging silently runs at about 1 kW. Writing the real limits avoids that and keeps the rate limiting consistent with the household policy.
-
-`/Settings/DynamicEss/GridImportLimit` and `GridExportLimit` have the same `-1` default and are **not** written: they are grid-connection policy rather than battery policy. If your system uses them, set them once by hand.
+- `/Settings/DynamicEss/GridImportLimit` and `GridExportLimit` (`victron.grid_import_limit_kw`, `victron.grid_export_limit_kw`, required). Their registered default is also `-1`, which the controller reads as `None`. On a Multi RS (Venus OS v3.85) `MultiRsDevice.charge`, `discharge` and `idle` then compute `grid_export_limit * -1000.0` without a None check. The resulting `TypeError` aborts every control loop that has to clamp its grid setpoint, and the controller falls back to plain self-consumption (`/DynamicEss/ReactiveStrategy` 93, `SELFCONSUME_UNEXPECTED_EXCEPTION`) instead of executing the window. This was observed on the first live run. Both are written and read back on every apply, whatever `write_battery_limits` says; set them in the configuration, not by hand on the GX, because the next apply overwrites them. `0` is accepted and means no import or no export.
 
 ## Battery care belongs to the optimiser
 
@@ -107,7 +106,28 @@ What that leaves here:
 
 - The hold arrives as steps with little or no battery power in them. It is constrained upstream as "at or above the target" rather than as an exact value, so a small surplus can keep trickling in throughout and the steps need not be flat. A step below `policy.idle_threshold_kw` becomes an idle window and takes its target SOC from the optimiser's own `soc_kwh`, so a hold planned for 100% is written as 100% rather than as whatever the accumulated efficiency error says; one drawing more than that is an ordinary charging step and its target is integrated from its power like any other. Which steps the hold covers is read from the payload rather than guessed at, and they are never merged into the windows around them. See [ARCHITECTURE.md](ARCHITECTURE.md#soc-conversion) and [Packing into 48 slots](ARCHITECTURE.md#packing-into-48-slots).
 - The SOC window (`battery.min_soc` .. `battery.max_soc`, widened by `policy.soc_tolerance_pct`) still applies to every window, including the ones that hold at the top. A plan that aims above `battery.max_soc` is rejected, or clamped with `policy.clamp_soc`. If the optimiser is configured to reach 100%, `battery.max_soc` must allow it.
-- `battery.max_charge_kw` still caps what any window may ask for, and the warning about `/Control/ActiveSocLimit` still fires when a plan aims below the enforced floor.
+- `battery.max_charge_kw` still caps what any window may ask for, and the warning about the ESS minimum SOC still fires when a plan aims below the enforced floor.
+
+## What a zero-exchange window gives up
+
+Steps the optimiser makes the battery the zero-exchange enforcer of are written as `SELFCONSUME` (see [ARCHITECTURE.md](ARCHITECTURE.md#zero-exchange-windows)). That trades plan fidelity for grid fidelity, and on a Multi RS it gives up more than the name suggests:
+
+- The battery may end the window off-plan. The controller has no target there; it follows the grid meter. Every cycle re-reads the measured SOC and the optimiser re-plans every 15 minutes, which bounds how far that goes.
+- `battery.min_soc` and `battery.max_soc` are not enforced inside the window. Only the ESS minimum SOC and 100% are. That is why the executor uses zero exchange only when it can read an ESS floor at or above `battery.min_soc - policy.soc_tolerance_pct` for the device Dynamic ESS drives (an ambiguous or missing floor disables it), and only with `battery.max_soc: 100`.
+- The Dynamic ESS charge and discharge limits (`BatteryChargeLimit`, `BatteryDischargeLimit`) and the grid limits are not applied in SELFCONSUME. The bounds are DVCC, the BMS current limits and the inverter rating.
+- The restriction bits are not applied on a Multi RS. With the setpoint at 0 the battery neither grid-charges nor exports on purpose, but nothing enforces `GRID2BAT` or `BAT2GRID` there.
+- With `default_allow_grid_feed_in: false`, DC PV surplus the battery cannot take is curtailed. AC-coupled PV is not affected.
+- An unforecast EV session is fed from the battery: Mimirheim suppresses EV load balancing while the battery is the enforcer.
+
+If the ESS minimum SOC is lowered below `battery.min_soc - policy.soc_tolerance_pct` while SELFCONSUME windows are already written, new plans stop using zero exchange, but the windows on the GX keep running until a new plan replaces them. If the new plan is rejected, they keep running until the schedule goes stale and the fallback applies: with `policy.fallback_on_invalid: disable_dynamic_ess` Dynamic ESS is switched off, while `leave_mode` (or `victron.fallback_mode: -1`) leaves the windows running until they end. Switching off is no better here: plain ESS self-consumes down to the same lowered floor. Keep the ESS minimum SOC at or above `battery.min_soc`; the executor cannot defend a floor the inverter does not enforce.
+
+Care holds and holds at the top are never self-consumed, and a flagged step the executor declines is written as `TARGETSOC`. The service logs once per solve when that happens, because it means the optimiser and the executor disagree.
+
+Rollout order:
+
+1. Ship the executor. Without flags in the schedule it does nothing.
+2. Fix Mimirheim's arbitration first (`~/repo/mimirheim/docs/HANDOFF-zero-exchange-arbitration.md`). Today its battery headroom ignores SOC, so a full battery stays the enforcer. Every step the executor then declines has no enforcer at all, where with the capability off the Enphase would have been one.
+3. Only then switch on `batteries.<name>.capabilities.zero_exchange` in Mimirheim.
 
 ## What remains enforced by Victron
 
@@ -115,14 +135,14 @@ This executor writes settings. It does not control the inverter, and it cannot e
 
 - The **ESS assistant** owns the actual grid setpoint and the inverter limits.
 - **DVCC**, the **BMS** and the charge/discharge current limits cap what any schedule can do. A target SOC is a request, not an override.
-- The **active minimum SOC** (`com.victronenergy.system /Control/ActiveSocLimit`, which the BatteryLife delegate maintains) is a hard floor: the controller will not discharge below `max(target_soc, active_soc_limit)`. The executor reads that value and warns when a plan aims below it, but it does not try to change it.
+- The **ESS minimum SOC** is a hard floor: the controller will not discharge below `max(target_soc, minimum_soc)`. On VE.Bus it is `com.victronenergy.system /Control/ActiveSocLimit`, which the BatteryLife delegate maintains; on a Multi RS that path is empty and the floor is `/Settings/Ess/MinimumSocLimit` on the `com.victronenergy.acsystem` service. The executor reads the floor of the device Dynamic ESS drives and warns when a TARGETSOC window aims below it, but it does not try to change it.
 - The controller itself keeps its own guards: it refuses a target SOC at or below 0.1%, it applies its own charge and discharge hysteresis, and it stops if it finds no ESS assistant, KeepCharged mode, or external control.
 
 ## What this service does not guarantee
 
 - **It cannot fail safe if it dies.** If the process crashes or the GX loses the service while mode 4 and a written schedule are in place, the Dynamic ESS controller keeps executing those windows until the last one ends, and then self-consumes. The service is supervised by runit so it is restarted, and the written horizon is bounded by the schedule, but there is no external watchdog that would clear the mode for a dead executor.
 - **It does not verify that the schedule is a good idea.** Validation checks feasibility and policy, not economics. A bad forecast produces a bad schedule that passes every check here.
-- **It does not model anything but the battery.** The EV charger, the heat pump, PV curtailment and the deferrable loads in a Mimirheim schedule are ignored; the executor writes an empty EV instruction into the slots it owns, where that field exists, rather than translating Mimirheim's EV plan. Mimirheim's closed-loop authority model (`zero_exchange_active` and friends) is not implemented either.
+- **It does not model anything but the battery.** The EV charger, the heat pump, PV curtailment and the deferrable loads in a Mimirheim schedule are ignored; the executor writes an empty EV instruction into the slots it owns, where that field exists, rather than translating Mimirheim's EV plan. Of Mimirheim's closed-loop authority model only the battery's `zero_exchange_active` is read; see below.
 - **The SOC projection is a model.** It uses one capacity and two efficiencies. Real cells, temperature, inverter losses and BMS behaviour will drift away from it, which is exactly why the measured SOC is re-read and the whole plan is recomputed every cycle instead of being integrated forever.
 - **It trusts the clock.** Freshness is a comparison of timestamps. A GX with a wrong clock and a schedule with a correct one will reject everything, or, in the other direction, accept something old. `policy.schedule_time_tolerance` bounds the damage in one direction only. Keep NTP working.
 - **The value of a target-SOC window is not the same as a power setpoint.** The controller decides the charge rate itself from the SOC difference and the remaining window time. The trajectory is reproduced, the instantaneous power is not.

@@ -95,6 +95,13 @@ victron:
   # set them, scheduled charging is silently capped at about 1 kW.
   write_battery_limits: true
 
+  # The grid connection in kW, written to /Settings/DynamicEss/GridImportLimit
+  # and GridExportLimit. Required. Left at the -1 default, Dynamic ESS on a
+  # Multi RS raises an exception in every window that has to limit its grid
+  # setpoint and self-consumes instead of executing the window.
+  grid_import_limit_kw: 17.25   # 3x25A
+  grid_export_limit_kw: 17.25
+
   # Switch Dynamic ESS off when a write fails after it has already changed
   # something. The schedule is then a mixture of the new plan, one
   # deactivated window and the old plan, which is not a plan at all.
@@ -123,6 +130,9 @@ victron:
 
 battery:
   min_soc: 20.0
+  # Below 100, the steps the optimiser flags for zero exchange are written as
+  # targetsoc: a selfconsume window charges to full and cannot honour a lower
+  # maximum. See "Zero-exchange windows" in docs/ARCHITECTURE.md.
   max_soc: 100.0
   # Informational floor for household planning; the executor does not
   # discharge below min_soc.

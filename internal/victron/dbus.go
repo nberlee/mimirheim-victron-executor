@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 
@@ -129,6 +130,26 @@ func (b *DBusBus) GetTree(ctx context.Context, service, path string) (map[string
 		}
 		out[strings.TrimPrefix(k, "/")] = v
 	}
+	return out, nil
+}
+
+// ListServices implements Bus.
+func (b *DBusBus) ListServices(ctx context.Context, prefix string) ([]string, error) {
+	b.mu.Lock()
+	obj := b.conn.BusObject()
+	b.mu.Unlock()
+
+	var names []string
+	if err := obj.CallWithContext(ctx, "org.freedesktop.DBus.ListNames", 0).Store(&names); err != nil {
+		return nil, fmt.Errorf("list d-bus services: %w", err)
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if strings.HasPrefix(n, prefix) {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
 	return out, nil
 }
 

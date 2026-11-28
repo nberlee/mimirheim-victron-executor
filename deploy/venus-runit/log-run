@@ -3,8 +3,11 @@
 #
 # Installed as /data/mimirheim-victron-executor/service/log/run. multilog is
 # what the stock Venus OS services use: it timestamps every line and rotates
-# at 25 kB over 4 files, so the log can never fill the data partition.
+# at 1 MB over 10 files, so the log is capped at about 10 MB and can never
+# fill the data partition. The stock services keep 25 kB over 4 files, but
+# they barely log; at roughly 100 lines an hour this keeps weeks of history,
+# enough to look back at an incident after the fact.
 
 LOGDIR=/var/log/mimirheim-victron-executor
 mkdir -p "$LOGDIR"
-exec multilog t s25000 n4 "$LOGDIR"
+exec multilog t s1000000 n10 "$LOGDIR"

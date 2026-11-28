@@ -46,6 +46,14 @@ func (d *DryRunBus) GetTree(ctx context.Context, service, path string) (map[stri
 	return d.under.GetTree(ctx, service, path)
 }
 
+// ListServices implements Bus.
+func (d *DryRunBus) ListServices(ctx context.Context, prefix string) ([]string, error) {
+	if d.under == nil {
+		return nil, nil
+	}
+	return d.under.ListServices(ctx, prefix)
+}
+
 // Writable implements Bus and always reports false.
 func (d *DryRunBus) Writable() bool { return false }
 

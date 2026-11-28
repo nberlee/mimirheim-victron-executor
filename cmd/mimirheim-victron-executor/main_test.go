@@ -149,7 +149,7 @@ func (s *stubVictron) ReadActualSoc(context.Context) (float64, bool, error) {
 func (s *stubVictron) ReadMode(context.Context) (victron.Mode, bool, error) {
 	return victron.ModeLocal, true, nil
 }
-func (s *stubVictron) ReadActiveSocLimit(context.Context) (float64, bool, error) {
+func (s *stubVictron) ReadEssMinimumSoc(context.Context) (float64, bool, error) {
 	return 0, false, nil
 }
 func (s *stubVictron) Apply(context.Context, victron.ApplyInput, *slog.Logger) (victron.ApplyResult, error) {
