@@ -268,8 +268,21 @@ deploy: check build prepare
     echo "validating the configuration on the GX"
     {{ sh }} '{{ root }}/{{ binary }} validate-config --config {{ root }}/config.yaml'
 
+    log_run_before=$({{ sh }} 'sha256sum {{ root }}/service/log/run 2>/dev/null | cut -d" " -f1' || true)
+
     echo "installing"
     {{ sh }} 'sh {{ root }}/deploy/venus-runit/install.sh'
+
+    # multilog only reads its settings when it starts, and on Venus OS
+    # 'svc -t' on the log service does not restart it. When install.sh has
+    # changed the log run script, the running multilog is stopped by pid; its
+    # supervisor starts it again from the new script. The pipe from the
+    # executor stays open meanwhile, so no line is lost.
+    log_run_after=$({{ sh }} 'sha256sum {{ root }}/service/log/run | cut -d" " -f1')
+    if [ "$log_run_before" != "$log_run_after" ]; then
+        echo "the log settings changed: restarting the log service"
+        {{ sh }} 'pid=$(svstat /service/{{ binary }}/log | sed -n "s/.*(pid \([0-9]*\)).*/\1/p"); if [ -n "$pid" ]; then kill "$pid"; fi'
+    fi
 
     # install.sh only writes the service directory. An already-running service
     # keeps executing the old binary until it is restarted, so without this an

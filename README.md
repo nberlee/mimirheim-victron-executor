@@ -31,6 +31,8 @@ flowchart LR
     C -- "setpoints" --> I
 ```
 
+Not using Mimirheim? Any optimiser that can publish a JSON list of battery kW per step can drive it; the format is in [docs/SCHEDULE_FORMAT.md](docs/SCHEDULE_FORMAT.md).
+
 The executor never drives the inverter itself. It only writes settings the Victron controller already reads, and ESS, DVCC and the BMS keep every limit they have today.
 
 ## What happens every minute
@@ -219,6 +221,7 @@ The D-Bus writer and the stock controller's behaviour are verified on real hardw
 | document | read it for |
 | -------- | ----------- |
 | [docs/FLOW.md](docs/FLOW.md) | what happens when: the cycle, the conversion, the write burst and the controller, as diagrams |
+| [docs/SCHEDULE_FORMAT.md](docs/SCHEDULE_FORMAT.md) | the schedule JSON it accepts, for driving it from another optimiser, and every reason a schedule is rejected |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | the packages, the SOC conversion, window semantics, zero exchange and write ordering |
 | [docs/SAFETY.md](docs/SAFETY.md) | what can go wrong, the fail-safe, and the checklist before going live |
 | [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md) | installation, configuration, upgrades, rollback and troubleshooting |

@@ -228,13 +228,34 @@ Deleting the file makes the executor believe nothing was ever written, so the fi
 
 ## 9. Upgrading
 
+`just deploy` does all of this and then verifies the running version. By hand, from the development machine, with `<arch>` as in section 2:
+
 ```sh
-# <arch> as in section 3
-svc -d /service/mimirheim-victron-executor
+# the binary goes to a temporary name first, so an interrupted copy never
+# leaves a half-written executable in place
 scp dist/mimirheim-victron-executor-linux-<arch> \
-    root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor
-ssh root@<gx> '/data/mimirheim-victron-executor/deploy/venus-runit/install.sh'
+    root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor.new
+scp -r deploy/venus-runit root@<gx>:/data/mimirheim-victron-executor/deploy/
+ssh root@<gx> 'cd /data/mimirheim-victron-executor &&
+    chmod 755 mimirheim-victron-executor.new &&
+    mv mimirheim-victron-executor.new mimirheim-victron-executor &&
+    deploy/venus-runit/install.sh &&
+    svc -t /service/mimirheim-victron-executor'
+```
+
+From a release archive on the GX itself, stop the service first so the running binary is not overwritten in place, unpack as in section 2 (the archive contains no `config.yaml`, so yours is kept), and start it again. The plan already written keeps running on the GX in the meantime.
+
+```sh
+svc -d /service/mimirheim-victron-executor
+tar -xzf mimirheim-victron-executor-<version>-linux-<arch>.tar.gz --strip-components=1 -C /data/mimirheim-victron-executor
+/data/mimirheim-victron-executor/deploy/venus-runit/install.sh
 svc -u /service/mimirheim-victron-executor
+```
+
+`install.sh` only writes the service directory; the restart is what makes the new binary run. If a release changes `deploy/venus-runit/log-run`, the log service has to be restarted too, because multilog reads its settings only when it starts and `svc -t` does not restart it on Venus OS. Stop it by pid; its supervisor starts it again from the new script, and no log line is lost:
+
+```sh
+kill $(svstat /service/mimirheim-victron-executor/log | sed -n 's/.*(pid \([0-9]*\)).*/\1/p')
 ```
 
 After a Venus OS firmware update, `/service` is rebuilt and the symlink is gone. `/data/rc.local` re-creates it at boot. If the service is missing anyway, run `install.sh` again.
