@@ -57,7 +57,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Only a tag with a suffix (v0.2.0-rc1) is a pre-release. GitHub
+          # never shows a pre-release as the latest release, so marking all
+          # of v0.x that way left the repository without one.
           prerelease=""
-          case "${GITHUB_REF_NAME}" in v0.*|*-*) prerelease="--prerelease" ;; esac
+          case "${GITHUB_REF_NAME}" in *-*) prerelease="--prerelease" ;; esac
           gh release create "${GITHUB_REF_NAME}" ${prerelease} --generate-notes \
             release/*.tar.gz release/mimirheim-victron-executor-linux-* release/SHA256SUMS
