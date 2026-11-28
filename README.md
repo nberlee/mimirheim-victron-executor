@@ -1,8 +1,18 @@
 # mimirheim-victron-executor
 
-**Let an optimiser plan your battery, and let Victron execute it.**
+**Victron Dynamic ESS, planned by Mimirheim instead of VRM.**
 
-A small, deliberately boring service for a Victron GX device (Cerbo GX, Ekrano GX). It takes the battery plan [Mimirheim](https://github.com/jsimonetti/mimirheim) publishes on MQTT, checks it, turns it into Victron Dynamic ESS schedule windows, and hands those to the stock Dynamic ESS controller. Mimirheim decides *when* to charge, discharge or export; the Victron firmware does the actual driving; this executor sits in between and makes sure only a fresh, sane plan ever reaches the inverter.
+Victron's Dynamic ESS (DESS) has two halves: a planner in VRM, Victron's cloud portal (Victron Remote Management), that decides when the battery charges, discharges and exports, and a controller on the GX that carries that plan out. This project replaces the planner. [Mimirheim](https://github.com/jsimonetti/mimirheim), an optimiser you run yourself, makes the plan; this executor, a small service on the GX (Cerbo GX, Ekrano GX), checks it and hands it to the same stock Dynamic ESS controller in local mode. **VRM is not involved at all**: no VRM account, no cloud planner, and no internet access on the GX.
+
+| | Dynamic ESS with VRM | Dynamic ESS with Mimirheim and this executor |
+| - | -------------------- | -------------------------------------------- |
+| who plans | VRM, in Victron's cloud | Mimirheim, on your own network |
+| what the plan can take into account | VRM's own price, solar and consumption forecasts | everything you configure in Mimirheim: your tariffs, PV forecasts, EV charging, other loads |
+| how the plan reaches the GX | the GX fetches it from VRM over the internet | over MQTT on your network; the GX needs no internet |
+| who executes it on the GX | the stock Dynamic ESS controller | the same stock Dynamic ESS controller, unchanged |
+| Dynamic ESS mode | 1 (VRM) | 4 (local) |
+
+Mimirheim decides *when*; the Victron firmware does the actual driving; this executor sits in between and makes sure only a fresh, sane plan ever reaches the inverter. VRM Dynamic ESS and this executor cannot run at the same time: they would write the same schedule. VRM for monitoring is a separate matter; this executor neither needs it nor talks to it.
 
 > [!WARNING]
 > This program writes the settings that decide when a battery charges, discharges and exports, on a live energy system. It starts in dry run and writes nothing until you turn that off. Read [docs/SAFETY.md](docs/SAFETY.md) before you do: it describes what can go wrong, what the fail-safe does about it, and what this executor cannot protect you from. You use it at your own risk; see the [license](LICENSE).
