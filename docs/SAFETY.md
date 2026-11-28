@@ -162,6 +162,7 @@ The behaviour below was verified on a Cerbo GX MK2 (`armv7l`) running Venus OS *
 | `AllowGridFeedIn` and the no-battery-to-grid restriction do what they say | confirmed: `com.victronenergy.hub4 /Overrides/FeedInExcess` went to 1 and `MaxDischargePower` was capped to the local load |
 | `/Control/ActiveSocLimit` exists on `com.victronenergy.system` | confirmed (35% on that system) |
 | Venus OS userland architecture | `armv7l`, so the `linux-armv7` build |
+| `/data/rc.local` re-creates the `/service` symlink after a firmware update | confirmed in production on a Cerbo GX MK3: the service came back after Venus OS updates without being reinstalled |
 | `soc_kwh` in the Mimirheim payload is the end-of-step state of charge | confirmed from the upstream source: "Terminal state of charge in kWh at the end of this time step". The fallback starting SOC backs the remaining part of step 0 out of it |
 
 Two assumptions turned out to be **wrong**, and the code was changed:
