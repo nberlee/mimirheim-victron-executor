@@ -149,7 +149,7 @@ This executor writes settings. It does not control the inverter, and it cannot e
 
 ## What has been confirmed on hardware
 
-The behaviour below was verified on a Cerbo GX (`armv7l`) running Venus OS **v3.80~46** in demo mode, by writing a real schedule and reading it back. On that firmware there is no `com.victronenergy.dynamicess` service: Dynamic ESS is part of `hub4control`, while the settings layout, the enums and the ranges are the ones this executor was built against.
+The behaviour below was verified on a Cerbo GX MK2 (`armv7l`) running Venus OS **v3.80~46** in demo mode, by writing a real schedule and reading it back. On that firmware there is no `com.victronenergy.dynamicess` service: Dynamic ESS is part of `hub4control`, while the settings layout, the enums and the ranges are the ones this executor was built against.
 
 | assumption | result |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |

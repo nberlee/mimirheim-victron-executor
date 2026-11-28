@@ -62,7 +62,7 @@ uname -m
 | `armv7l` | `mimirheim-victron-executor-linux-armv7` |
 | `aarch64` | `mimirheim-victron-executor-linux-arm64` |
 
-GX devices are ARM, so releases contain only these two. Cerbo GX and Ekrano GX are 64-bit hardware, but the Venus OS userland has historically been 32-bit ARM: a Cerbo GX on v3.80 answered `armv7l`, and one on v3.85 `aarch64`. Check rather than assume; the binaries are static and have no dependencies either way. `make build` also produces a `linux-amd64` binary, for running the tests and the dry run on a development machine.
+GX devices are ARM, so releases contain only these two. Cerbo GX and Ekrano GX are 64-bit hardware, but the Venus OS userland has historically been 32-bit ARM: a Cerbo GX MK2 on v3.80 answered `armv7l`, a Cerbo GX MK3 on v3.85 `aarch64`. Check rather than assume; the binaries are static and have no dependencies either way. `make build` also produces a `linux-amd64` binary, for running the tests and the dry run on a development machine.
 
 Download them from the [releases page](https://github.com/nberlee/mimirheim-victron-executor/releases), or build them on the development machine:
 

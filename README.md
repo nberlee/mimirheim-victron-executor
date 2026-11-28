@@ -211,8 +211,8 @@ The D-Bus writer and the stock controller's behaviour are verified on real hardw
 
 | GX | Venus OS | inverter | battery |
 | -- | -------- | -------- | ------- |
-| Cerbo GX (`aarch64`) | v3.85 | 3x Multi RS Solar 48/6000, three-phase | 50 kWh sodium-ion, CAN BMS |
-| Cerbo GX (`armv7l`) | v3.80~46 | demo mode | demo mode |
+| Cerbo GX MK3 (`aarch64`) | v3.85 | 3x Multi RS Solar 48/6000, three-phase | 50 kWh sodium-ion, CAN BMS; in production |
+| Cerbo GX MK2 (`armv7l`) | v3.80~46 | demo mode | demo mode; where it was developed |
 
 ## Documentation
 
