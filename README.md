@@ -153,7 +153,15 @@ make native
 
 `--soc` is the starting state of charge; on the GX the executor reads the real one. To grab a live payload: `mosquitto_sub -h <broker> -u <user> -P <password> -t 'mimir/strategy/schedule' -C 1 > schedule.json`.
 
-**Install on the GX.** Prebuilt binaries for every GX architecture are on the [releases page](https://github.com/nberlee/mimirheim-victron-executor/releases), each with an archive that installs on the GX without a development machine. With [just](https://just.systems) on your machine and nothing extra on the GX:
+**Install on the GX.** There are three ways, and they install exactly the same files:
+
+| from | how | needs |
+| ---- | --- | ----- |
+| a [release](https://github.com/nberlee/mimirheim-victron-executor/releases), through your machine | `just deploy-release v0.1.0` | [just](https://just.systems), curl, SSH to the GX; no Go, and no internet on the GX |
+| the source | `just deploy` | the same, plus Go |
+| a release, on the GX itself | by hand, see [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md#2-pick-the-right-binary) | internet on the GX |
+
+`just deploy-release` downloads the archive for the GX's architecture, checks it against the release's `SHA256SUMS`, and then installs it the way `just deploy` installs a local build. With just:
 
 ```sh
 cp .deploy.env.example .deploy.env       # then edit: GX_HOST, GX_SSH_OPTS
@@ -162,11 +170,11 @@ mkdir -p local && cp deploy/example-config.yaml local/config.yaml && $EDITOR loc
 just probe          # read the GX, change nothing
 just prepare        # is this GX fit to deploy to?
 just push-config    # configuration and password, validated on the device
-just deploy         # build, copy, install, restart, verify
+just deploy-release v0.1.0   # or: just deploy, to build from source
 just go-live yes    # after reading docs/SAFETY.md
 ```
 
-`just deploy` is also the update. It never touches `config.yaml` or the state file. The manual steps, the log locations and the full rollback are in [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md).
+Both deploy recipes check the configuration with the new binary before it replaces the old one, restart the service, and verify that the binary on the GX is the one intended and is the one running. Either is also the update. It never touches `config.yaml` or the state file. The manual steps, the log locations and the full rollback are in [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md).
 
 ## Day to day
 

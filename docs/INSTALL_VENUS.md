@@ -17,7 +17,9 @@ just push-config    # configuration and password, validated on the device
 just deploy         # build, copy, install, restart, verify
 ```
 
-`just deploy` is also the update: it replaces the binary and the service scripts, restarts, and then checks that the version now running is the one just built. It never touches `config.yaml` or the state file - configuration moves only through `just push-config`.
+To install a published release instead of building from source, run `just deploy-release <version>` in place of `just deploy`, for example `just deploy-release v0.1.0`. It downloads the archive for the GX's architecture on your machine, checks it against the release's `SHA256SUMS`, and installs it exactly the way `just deploy` does, so it works without Go and without internet access on the GX.
+
+`just deploy` (or `just deploy-release <version>`) is also the update: it replaces the binary and the service scripts, restarts, and then checks that the version now running is the one just built or downloaded. It never touches `config.yaml` or the state file - configuration moves only through `just push-config`.
 
 `.deploy.env` and `local/` are outside version control, because they name your GX and hold your MQTT credentials.
 

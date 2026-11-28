@@ -44,7 +44,7 @@ jobs:
             dir="mimirheim-victron-executor-${GITHUB_REF_NAME}-linux-${arch}"
             mkdir -p "release/${dir}/deploy"
             cp "${bin}" "release/${dir}/mimirheim-victron-executor"
-            cp -r deploy/venus-runit deploy/example-config.yaml "release/${dir}/deploy/"
+            cp -r deploy/venus-runit deploy/example-config.yaml deploy/gx-probe.sh "release/${dir}/deploy/"
             cp LICENSE README.md "release/${dir}/"
             tar -C release -czf "release/${dir}.tar.gz" "${dir}"
             cp "${bin}" "release/mimirheim-victron-executor-linux-${arch}"

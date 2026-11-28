@@ -28,6 +28,10 @@ ssh_opts := env_var_or_default("GX_SSH_OPTS", "")
 config_file := env_var_or_default("GX_CONFIG", "local/config.yaml")
 password_file := env_var_or_default("GX_PASSWORD_FILE", "")
 http_port := env_var_or_default("GX_HTTP_PORT", "8097")
+github_repo := env_var_or_default("GITHUB_REPO", "nberlee/mimirheim-victron-executor")
+# Where deploy-release downloads from; the release tag is appended. Overridable
+# for a mirror, or for testing against a local copy of a release.
+release_base := env_var_or_default("RELEASE_BASE_URL", "https://github.com/" + github_repo + "/releases/download")
 
 binary := "mimirheim-victron-executor"
 root := "/data/mimirheim-victron-executor"
@@ -248,6 +252,52 @@ deploy: check build prepare
     arch=$(just arch)
     local_binary="dist/{{ binary }}-linux-$arch"
     [ -f "$local_binary" ] || { echo "$local_binary was not built" >&2; exit 1; }
+    just _install "$local_binary" deploy
+
+# Download a published release on this machine, check it against the
+# release's SHA256SUMS, and install it on the GX exactly as `just deploy`
+# installs a local build: validate the configuration with the new binary
+# first, replace atomically, install, restart, verify. The GX itself needs no
+# internet access. version is a release tag, for example v0.1.0.
+[doc("Install a published GitHub release on the GX, through this machine.")]
+deploy-release version: prepare
+    #!/usr/bin/env -S bash -euo pipefail
+    version="{{ version }}"
+    if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        echo "'$version' is not a release tag such as v0.1.0" >&2
+        exit 1
+    fi
+    arch=$(just arch)
+    name="{{ binary }}-${version}-linux-${arch}"
+    base="{{ release_base }}/${version}"
+    work=$(mktemp -d)
+    trap 'rm -rf "${work:?}"' EXIT
+
+    echo "downloading $name.tar.gz"
+    curl -fsSL -o "$work/$name.tar.gz" "$base/$name.tar.gz"
+    curl -fsSL -o "$work/SHA256SUMS" "$base/SHA256SUMS"
+    # Exactly the archive's own line, checked by sha256sum itself: a missing
+    # or mismatching entry stops here, before anything reaches the GX.
+    line=$(grep -E "^[0-9a-f]{64}  $name\.tar\.gz$" "$work/SHA256SUMS" || true)
+    if [ -z "$line" ]; then
+        echo "SHA256SUMS of $version has no entry for $name.tar.gz" >&2
+        exit 1
+    fi
+    (cd "$work" && echo "$line" | sha256sum -c --quiet -)
+    echo "checksum ok"
+
+    tar -xzf "$work/$name.tar.gz" -C "$work"
+    just _install "$work/$name/{{ binary }}" "$work/$name/deploy" "$version"
+
+# The install half of deploy and deploy-release: binary_path is the executable
+# to install, deploy_dir a directory holding venus-runit/ and gx-probe.sh, and
+# version what the binary should report (empty: what this git tree describes).
+_install binary_path deploy_dir version="": require-host
+    #!/usr/bin/env -S bash -euo pipefail
+    local_binary="{{ binary_path }}"
+    deploy_dir="{{ deploy_dir }}"
+    [ -f "$local_binary" ] || { echo "$local_binary does not exist" >&2; exit 1; }
+    [ -d "$deploy_dir/venus-runit" ] || { echo "$deploy_dir/venus-runit does not exist" >&2; exit 1; }
 
     if ! {{ sh }} 'test -f {{ root }}/config.yaml'; then
         echo "there is no {{ root }}/config.yaml on the GX. Run 'just push-config' first." >&2
@@ -274,8 +324,10 @@ deploy: check build prepare
     {{ sh }} 'mv {{ root }}/{{ binary }}.new {{ root }}/{{ binary }}'
 
     echo "copying the service scripts"
-    {{ scp }} -q -r deploy/venus-runit "{{ target }}:{{ root }}/deploy/"
-    {{ scp }} -q deploy/gx-probe.sh "{{ target }}:{{ root }}/deploy/"
+    {{ scp }} -q -r "$deploy_dir/venus-runit" "{{ target }}:{{ root }}/deploy/"
+    if [ -f "$deploy_dir/gx-probe.sh" ]; then
+        {{ scp }} -q "$deploy_dir/gx-probe.sh" "{{ target }}:{{ root }}/deploy/"
+    fi
 
     log_run_before=$({{ sh }} 'sha256sum {{ root }}/service/log/run 2>/dev/null | cut -d" " -f1' || true)
 
@@ -301,10 +353,11 @@ deploy: check build prepare
         echo "the service could not be restarted; the GX may still be running the old binary." >&2
         exit 1
     fi
-    just verify "$(sha256sum "$local_binary" | cut -d' ' -f1)"
+    just verify "$(sha256sum "$local_binary" | cut -d' ' -f1)" "{{ version }}"
 
-# Check what is actually running on the GX.
-verify want_sha="": require-host
+# Check what is actually running on the GX. want_version defaults to what
+# this git tree describes itself as; deploy-release passes the release tag.
+verify want_sha="" want_version="": require-host
     #!/usr/bin/env -S bash -euo pipefail
     echo "== supervisor"
     {{ sh }} 'svstat /service/{{ binary }} /service/{{ binary }}/log'
@@ -348,7 +401,10 @@ verify want_sha="": require-host
     # of a dirty tree carry the same one. The uptime proves the process
     # restarted, so that binary is the one in control.
     running=$(echo "$state" | jq -r '.status.version // ""')
-    expected=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+    expected="{{ want_version }}"
+    if [ -z "$expected" ]; then
+        expected=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+    fi
     if [ -n "{{ want_sha }}" ]; then
         remote_sha=$({{ sh }} 'sha256sum {{ root }}/{{ binary }}' | cut -d' ' -f1)
         if [ "$remote_sha" != "{{ want_sha }}" ]; then
@@ -366,7 +422,7 @@ verify want_sha="": require-host
         echo "restarted ${up}s ago, so that is what is running"
     fi
     if [ "${running%% *}" != "$expected" ]; then
-        echo "the GX reports version '$running' but this tree is '$expected'." >&2
+        echo "the GX reports version '$running' but '$expected' was expected." >&2
         exit 1
     fi
     echo "running $running"
