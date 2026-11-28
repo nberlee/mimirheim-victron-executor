@@ -64,7 +64,9 @@ victron:
   # No D-Bus write happens while this is true. Run like this first.
   dry_run: true
   # Write /Settings/DynamicEss/Mode = 4 (local) after a successful write.
-  set_mode_when_valid: true
+  # Leave this false for the first live run: check the windows on the GX
+  # first, then set it to true. See "Go live" in docs/INSTALL_VENUS.md.
+  set_mode_when_valid: false
   # 0 writes mode 0 (off) when no trustworthy schedule is available,
   # -1 leaves the mode alone. VRM modes are never written.
   fallback_mode: 0

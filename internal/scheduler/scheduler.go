@@ -130,7 +130,19 @@ type Options struct {
 	// drives, in percent, or nil when it is not known. Inside a SELFCONSUME
 	// window it is the only floor, so zero exchange is not used without it.
 	EssMinSoc *float64
+	// SelfConsumeGridSetpointW is the grid setpoint, in W, that a SELFCONSUME
+	// window holds on this system, or nil when it is not known: 0 on a Multi
+	// RS, the ESS grid setpoint on VE.Bus. Zero exchange is used only when it
+	// is known and close to zero.
+	SelfConsumeGridSetpointW *float64
 }
+
+// selfConsumeSetpointToleranceW is how far from zero the grid setpoint a
+// SELFCONSUME window holds may be for the window to still count as zero
+// exchange. Installers often leave a small import bias, tens of watts, so the
+// meter never reads export; a larger setpoint is a deliberate import or
+// export the optimiser did not plan.
+const selfConsumeSetpointToleranceW = 100.0
 
 // Plan is the complete result of a conversion: the trajectory, the slots to
 // write and everything worth logging about them.
@@ -294,6 +306,13 @@ func zeroExchangeGate(sch mimirheim.Schedule, opt Options) (bool, string) {
 		return false, fmt.Sprintf("the ESS minimum state of charge %.1f%% is below battery.min_soc %.1f%% (tolerance %.1f%%), and inside a selfconsume window it is the only floor",
 			*opt.EssMinSoc, opt.Battery.MinSoc, opt.Policy.SocTolerancePct)
 	}
+	if opt.SelfConsumeGridSetpointW == nil {
+		return false, "the grid setpoint a selfconsume window holds is unknown: on VE.Bus it is the ESS grid setpoint, which could not be read, and on a mixed VE.Bus and Multi RS system it cannot be told which device Dynamic ESS drives"
+	}
+	if sp := *opt.SelfConsumeGridSetpointW; math.Abs(sp) > selfConsumeSetpointToleranceW {
+		return false, fmt.Sprintf("a selfconsume window holds the grid at the ESS grid setpoint of %.0f W, not at zero; set it within %.0f W of zero to use zero exchange",
+			sp, selfConsumeSetpointToleranceW)
+	}
 	return true, ""
 }
 
@@ -422,22 +441,32 @@ const catchUpWarnMinRemaining = 5 * time.Minute
 // needs more power than the battery may deliver in the time left. The
 // controller then runs at its limit and ends the window short of the target;
 // nothing else changes.
+//
+// The comparison is made the way the controller makes it. venus-dynamicess
+// (update_chargerate) asks for (target - soc) x BatteryCapacity / time left
+// as a battery-side, DC rate, and caps it at BatteryChargeLimit or
+// BatteryDischargeLimit - the same numbers as battery.max_charge_kw and
+// max_discharge_kw, which this executor writes there. CatchUpKW is the AC
+// equivalent and stays what the plan reports; comparing it with the DC limit
+// would warn about a charge the controller can still make and stay silent
+// about a discharge it cannot.
 func catchUpWarning(ps ProjectedStep, effective time.Duration, opt Options) (Warning, bool) {
-	if !ps.Reanchored || effective < catchUpWarnMinRemaining {
+	if !ps.Reanchored || effective < catchUpWarnMinRemaining || opt.CapacityKWh <= 0 {
 		return Warning{}, false
 	}
-	limit := opt.Battery.MaxDischargeKW
-	if ps.CatchUpKW < 0 {
-		limit = opt.Battery.MaxChargeKW
+	dcKW := (ps.SocEnd - ps.SocStart) / 100 * opt.CapacityKWh / effective.Hours()
+	limit := opt.Battery.MaxChargeKW
+	if dcKW < 0 {
+		limit = opt.Battery.MaxDischargeKW
 	}
-	if math.Abs(ps.CatchUpKW) <= limit+opt.Battery.PowerToleranceKW {
+	if math.Abs(dcKW) <= limit+opt.Battery.PowerToleranceKW {
 		return Warning{}, false
 	}
 	end := ps.Start.Add(ps.Duration).UTC().Format(time.RFC3339)
 	return Warning{
 		Key: "catch_up|" + end,
-		Message: fmt.Sprintf("the window in progress needs %.1f kW to reach the optimiser's %.2f%% by %s, more than the %.1f kW allowed; it will end short of the target",
-			math.Abs(ps.CatchUpKW), ps.SocEnd, end, limit),
+		Message: fmt.Sprintf("the window in progress needs %.1f kW at the battery to reach the optimiser's %.2f%% by %s, more than the %.1f kW allowed; it will end short of the target",
+			math.Abs(dcKW), ps.SocEnd, end, limit),
 	}, true
 }
 

@@ -17,7 +17,7 @@ import (
 
 // exampleConfig copies the shipped example configuration into a temporary
 // directory with a writable state path, so the commands can be run for real.
-func exampleConfig(t *testing.T) string {
+func exampleConfig(t *testing.T, replace ...string) string {
 	t.Helper()
 	data, err := os.ReadFile("../../deploy/example-config.yaml")
 	if err != nil {
@@ -27,6 +27,12 @@ func exampleConfig(t *testing.T) string {
 	out := strings.Replace(string(data),
 		`path: "/data/mimirheim-victron-executor/state.json"`,
 		`path: "`+filepath.Join(dir, "state.json")+`"`, 1)
+	for i := 0; i+1 < len(replace); i += 2 {
+		if !strings.Contains(out, replace[i]) {
+			t.Fatalf("example config has no %q to replace", replace[i])
+		}
+		out = strings.Replace(out, replace[i], replace[i+1], 1)
+	}
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(out), 0o600); err != nil {
 		t.Fatal(err)
@@ -113,11 +119,28 @@ func TestPrintPlanNeedsASoc(t *testing.T) {
 	}
 }
 
+// TestExampleConfigStartsSafe: the shipped configuration writes nothing, and
+// once dry_run is turned off it writes the windows but not the mode, so the
+// windows can be checked on the GX before Dynamic ESS is handed them.
+func TestExampleConfigStartsSafe(t *testing.T) {
+	data, err := os.ReadFile("../../deploy/example-config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"\n  dry_run: true\n", "\n  set_mode_when_valid: false\n"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("example config does not contain %q", strings.TrimSpace(want))
+		}
+	}
+}
+
 func TestDryRunMakesNoLiveWrites(t *testing.T) {
 	// The dry run reports what it would do and never touches a bus. On a
-	// machine without the Victron settings it still has to succeed.
+	// machine without the Victron settings it still has to succeed. Mode
+	// writing is enabled so the preview covers every setting a live run
+	// writes.
 	code, out, errOut := runCmd(t, "dry-run",
-		"--config", exampleConfig(t),
+		"--config", exampleConfig(t, "set_mode_when_valid: false", "set_mode_when_valid: true"),
 		"--schedule-file", "../../examples/schedule-mimirheim.json",
 		"--soc", "45",
 		"--now", "2026-09-07T11:50:00Z")
@@ -150,6 +173,9 @@ func (s *stubVictron) ReadMode(context.Context) (victron.Mode, bool, error) {
 	return victron.ModeLocal, true, nil
 }
 func (s *stubVictron) ReadEssMinimumSoc(context.Context) (float64, bool, error) {
+	return 0, false, nil
+}
+func (s *stubVictron) ReadSelfConsumeGridSetpoint(context.Context) (float64, bool, error) {
 	return 0, false, nil
 }
 func (s *stubVictron) Apply(context.Context, victron.ApplyInput, *slog.Logger) (victron.ApplyResult, error) {

@@ -89,7 +89,7 @@ stateDiagram-v2
     Following --> Off: write failed part way
     Off --> Following: fresh valid schedule
     Following --> Override: operator sets override
-    Override --> Following: override cleared
+    Override --> Holding: override cleared, re-evaluated at once
 ```
 
 | situation | what happens |
@@ -130,7 +130,7 @@ flowchart LR
     B --> C["3. live mode<br/>set_mode_when_valid: true"]
 ```
 
-Going live is two separate decisions on purpose: first let it write the windows and check them on the GX, then let it switch Dynamic ESS to local mode.
+Going live is two separate decisions on purpose: first let it write the windows and check them on the GX, then let it switch Dynamic ESS to local mode. The example configuration ships with `dry_run: true` and `set_mode_when_valid: false`, so `just go-live yes` only does step 2; step 3 is setting `set_mode_when_valid: true` yourself once the windows look right. Check that Dynamic ESS is off (mode 0) before step 2: on a GX already in local mode, written windows take effect at once.
 
 **Try it on your own machine first.** Dry run is the default, and nothing is written to D-Bus until `victron.dry_run` is `false`:
 
@@ -205,7 +205,7 @@ Three places describe the same battery, and they have to agree:
 | minimum SOC | `min_soc_kwh` | `battery.min_soc` | ESS minimum SoC (on a Multi RS: the inverter's own ESS setting) |
 | charge / discharge power | `charge_segments`, `discharge_segments` | `battery.max_charge_kw`, `max_discharge_kw` | written by the executor |
 
-A capacity mismatch makes every target drift. A minimum SOC on the GX above the other two makes the executor reject plans that go below it.
+A capacity mismatch makes every target drift. A minimum SOC on the GX above the other two means the battery stops discharging at the GX's floor while the plan expects it to go lower: the executor warns about every window that aims below it, and with zero-exchange windows the plans built on top of that can leave the allowed range and be rejected.
 
 ## Tested on
 
@@ -221,7 +221,7 @@ The D-Bus writer and the stock controller's behaviour are verified on real hardw
 | document | read it for |
 | -------- | ----------- |
 | [docs/FLOW.md](docs/FLOW.md) | what happens when: the cycle, the conversion, the write burst and the controller, as diagrams |
-| [docs/SCHEDULE_FORMAT.md](docs/SCHEDULE_FORMAT.md) | the schedule JSON it accepts, for driving it from another optimiser, and every reason a schedule is rejected |
+| [docs/SCHEDULE_FORMAT.md](docs/SCHEDULE_FORMAT.md) | the schedule JSON it accepts, for driving it from another optimiser, and why a schedule is rejected |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | the packages, the SOC conversion, window semantics, zero exchange and write ordering |
 | [docs/SAFETY.md](docs/SAFETY.md) | what can go wrong, the fail-safe, and the checklist before going live |
 | [docs/INSTALL_VENUS.md](docs/INSTALL_VENUS.md) | installation, configuration, upgrades, rollback and troubleshooting |

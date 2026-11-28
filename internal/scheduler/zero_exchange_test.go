@@ -15,10 +15,12 @@ const q = 15 * time.Minute
 
 func ptr(v float64) *float64 { return &v }
 
-// zxOptions is baseOptions with the ESS floor at battery.min_soc (20%).
+// zxOptions is baseOptions with the ESS floor at battery.min_soc (20%) and
+// a selfconsume window holding the grid at 0 W, as on a Multi RS.
 func zxOptions() Options {
 	opt := baseOptions()
 	opt.EssMinSoc = ptr(opt.Battery.MinSoc)
+	opt.SelfConsumeGridSetpointW = ptr(0)
 	return opt
 }
 
@@ -216,6 +218,11 @@ func TestZeroExchangeGate(t *testing.T) {
 		"floor unknown":       {func(o *Options, _ *mimirheim.Schedule) { o.EssMinSoc = nil }, "unknown"},
 		"floor below min_soc": {func(o *Options, _ *mimirheim.Schedule) { o.EssMinSoc = ptr(10) }, "below battery.min_soc"},
 		"max_soc below 100":   {func(o *Options, _ *mimirheim.Schedule) { o.Battery.MaxSoc = 90 }, "battery.max_soc"},
+		// On VE.Bus a selfconsume window holds the ESS grid setpoint, not
+		// zero: with -1000 W it exports a kilowatt the optimiser did not plan.
+		"setpoint unknown": {func(o *Options, _ *mimirheim.Schedule) { o.SelfConsumeGridSetpointW = nil }, "grid setpoint a selfconsume window holds is unknown"},
+		"setpoint exports": {func(o *Options, _ *mimirheim.Schedule) { o.SelfConsumeGridSetpointW = ptr(-1000) }, "-1000 W"},
+		"setpoint imports": {func(o *Options, _ *mimirheim.Schedule) { o.SelfConsumeGridSetpointW = ptr(500) }, "500 W"},
 		"no flags": {func(_ *Options, s *mimirheim.Schedule) {
 			for i := range s.Steps {
 				s.Steps[i].ZeroExchange = nil

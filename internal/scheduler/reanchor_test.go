@@ -265,3 +265,39 @@ func TestWarningsMarshalAsStrings(t *testing.T) {
 		t.Errorf("plan JSON = %s, want warnings as plain strings", data)
 	}
 }
+
+// TestCatchUpIsJudgedInBatteryUnits: venus-dynamicess asks for the gap times
+// BatteryCapacity over the time left, a battery-side (DC) rate, and caps it at
+// the limit this executor writes from max_charge_kw / max_discharge_kw. The
+// warning must make the same comparison, not compare the AC equivalent.
+//
+// 32 kWh, ten minutes left, limits 10 kW.
+//   - Discharge 50% -> 44.6%: 5.4% is 10.37 kW at the battery, over the limit,
+//     while its AC equivalent (9.85 kW) is under it. It must warn.
+//   - Charge 50% -> 55.16%: 5.16% is 9.9 kW at the battery, under the limit,
+//     while its AC equivalent (10.42 kW) is over it. It must not warn.
+func TestCatchUpIsJudgedInBatteryUnits(t *testing.T) {
+	warned := func(kw, predicted float64) bool {
+		t.Helper()
+		sch := steps(q, kw, kw)
+		sch.Steps[0].PredictedSoc = ptr(predicted)
+		opt := activeOptions(5*time.Minute, 50)
+		opt.Battery.MaxChargeKW, opt.Battery.MaxDischargeKW = 10, 10
+		plan := build(t, sch, opt)
+		if !plan.Steps[0].Reanchored {
+			t.Fatalf("step in progress was not re-anchored to %.2f%%", predicted)
+		}
+		for _, w := range plan.Warnings {
+			if strings.Contains(w.Message, "will end short") {
+				return true
+			}
+		}
+		return false
+	}
+	if !warned(8, 44.6) {
+		t.Error("a discharge that needs 10.37 kW at the battery was not reported")
+	}
+	if warned(-8, 55.16) {
+		t.Error("a charge that needs 9.9 kW at the battery was reported as unreachable")
+	}
+}

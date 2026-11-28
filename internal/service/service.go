@@ -111,6 +111,7 @@ type VictronClient interface {
 	ReadActualSoc(ctx context.Context) (float64, bool, error)
 	ReadMode(ctx context.Context) (victron.Mode, bool, error)
 	ReadEssMinimumSoc(ctx context.Context) (float64, bool, error)
+	ReadSelfConsumeGridSetpoint(ctx context.Context) (float64, bool, error)
 	Apply(ctx context.Context, in victron.ApplyInput, log *slog.Logger) (victron.ApplyResult, error)
 	DisableDynamicEss(ctx context.Context, opts victron.DisableOptions) (bool, error)
 }
@@ -341,17 +342,19 @@ func (s *Service) evaluate(parent context.Context) {
 	// The ESS floor is read before the conversion: inside a SELFCONSUME
 	// window it is the only floor, so zero exchange depends on it.
 	essMinSoc := s.readEssMinimumSoc(ctx)
+	selfConsumeSetpoint := s.readSelfConsumeGridSetpoint(ctx)
 
 	plan, err := scheduler.Build(sch, scheduler.Options{
-		Now:                   now,
-		StartSoc:              startSoc,
-		StartSocSource:        socSource,
-		CapacityKWh:           s.cfg.Victron.BatteryCapacityKWh,
-		Battery:               s.cfg.Battery,
-		Policy:                s.cfg.Policy,
-		MaxSlots:              s.cfg.Victron.MaxSlots,
-		MergePowerToleranceKW: s.cfg.Battery.PowerToleranceKW / 2,
-		EssMinSoc:             essMinSoc,
+		Now:                      now,
+		StartSoc:                 startSoc,
+		StartSocSource:           socSource,
+		CapacityKWh:              s.cfg.Victron.BatteryCapacityKWh,
+		Battery:                  s.cfg.Battery,
+		Policy:                   s.cfg.Policy,
+		MaxSlots:                 s.cfg.Victron.MaxSlots,
+		MergePowerToleranceKW:    s.cfg.Battery.PowerToleranceKW / 2,
+		EssMinSoc:                essMinSoc,
+		SelfConsumeGridSetpointW: selfConsumeSetpoint,
 	})
 	if err != nil {
 		s.handleUnusable(ctx, now, policy.Reject(policy.ReasonConversion, "%s", err))
@@ -913,6 +916,20 @@ func (s *Service) readEssMinimumSoc(ctx context.Context) *float64 {
 	v, ok, err := s.victron.ReadEssMinimumSoc(ctx)
 	if err != nil {
 		s.log.Debug("reading the ESS minimum state of charge failed", "error", err)
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	return &v
+}
+
+// readSelfConsumeGridSetpoint returns the grid setpoint a SELFCONSUME window
+// holds, or nil when it cannot be established.
+func (s *Service) readSelfConsumeGridSetpoint(ctx context.Context) *float64 {
+	v, ok, err := s.victron.ReadSelfConsumeGridSetpoint(ctx)
+	if err != nil {
+		s.log.Debug("reading the self-consume grid setpoint failed", "error", err)
 		return nil
 	}
 	if !ok {

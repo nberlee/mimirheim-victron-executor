@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -212,6 +213,7 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	nowFlag := fs.String("now", "", "evaluate as if it were this RFC3339 time (default: the current time)")
 	solveTimeFlag := fs.String("solve-time", "", "solve time to assume when the payload carries none (RFC3339)")
 	essMinSocFlag := fs.Float64("ess-min-soc", -1, "ESS minimum state of charge in percent, as the GX enforces it; without it, dry-run reads it from the GX when one is reachable, and the zero-exchange flags are not used when it stays unknown")
+	gridSetpointFlag := fs.Float64("selfconsume-grid-setpoint", math.NaN(), "grid setpoint in W that a selfconsume window holds: 0 on a Multi RS, the ESS grid setpoint on VE.Bus; without it, dry-run reads it from the GX when one is reachable, and the zero-exchange flags are not used when it stays unknown")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -287,6 +289,11 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 		v := *essMinSocFlag
 		essMinSoc = &v
 	}
+	var gridSetpoint *float64
+	if !math.IsNaN(*gridSetpointFlag) {
+		v := *gridSetpointFlag
+		gridSetpoint = &v
+	}
 
 	// dry-run talks to the GX anyway, so it asks for the floor the service
 	// would use. print-plan touches nothing and relies on the flag.
@@ -304,18 +311,26 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 				essMinSoc = &v
 			}
 		}
+		if gridSetpoint == nil {
+			if v, ok, err := client.ReadSelfConsumeGridSetpoint(context.Background()); err != nil {
+				log.Warn("reading the self-consume grid setpoint failed", "error", err)
+			} else if ok {
+				gridSetpoint = &v
+			}
+		}
 	}
 
 	plan, err := scheduler.Build(sch, scheduler.Options{
-		Now:                   now,
-		StartSoc:              soc,
-		StartSocSource:        socSource,
-		CapacityKWh:           cfg.Victron.BatteryCapacityKWh,
-		Battery:               cfg.Battery,
-		Policy:                cfg.Policy,
-		MaxSlots:              cfg.Victron.MaxSlots,
-		MergePowerToleranceKW: cfg.Battery.PowerToleranceKW / 2,
-		EssMinSoc:             essMinSoc,
+		Now:                      now,
+		StartSoc:                 soc,
+		StartSocSource:           socSource,
+		CapacityKWh:              cfg.Victron.BatteryCapacityKWh,
+		Battery:                  cfg.Battery,
+		Policy:                   cfg.Policy,
+		MaxSlots:                 cfg.Victron.MaxSlots,
+		MergePowerToleranceKW:    cfg.Battery.PowerToleranceKW / 2,
+		EssMinSoc:                essMinSoc,
+		SelfConsumeGridSetpointW: gridSetpoint,
 	})
 	if err != nil {
 		return err

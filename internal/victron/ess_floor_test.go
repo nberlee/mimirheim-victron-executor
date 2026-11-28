@@ -135,3 +135,61 @@ func TestReadEssMinimumSocIgnoresTheSocService(t *testing.T) {
 		t.Errorf("ReadEssMinimumSoc = %.2f, true; want unknown (system 20 against acsystem 60)", got)
 	}
 }
+
+// TestReadSelfConsumeGridSetpoint pins what a SELFCONSUME window holds the
+// grid at: 0 on a Multi RS, which writes that itself, and the ESS grid
+// setpoint on VE.Bus, which leaves plain ESS in charge. A system that cannot
+// be told apart, or a VE.Bus setpoint that cannot be read, is unknown.
+func TestReadSelfConsumeGridSetpoint(t *testing.T) {
+	cases := []struct {
+		name   string
+		seed   func(f *FakeBus)
+		want   float64
+		wantOK bool
+	}{
+		{
+			name: "multi rs holds zero, whatever the ESS setpoint says",
+			seed: func(f *FakeBus) {
+				f.Seed(acsys0, PathEssMinimumSocLimit, Float(40))
+				f.Seed(DefaultSettingsService, PathEssGridSetpoint, Float(-1000))
+			},
+			want: 0, wantOK: true,
+		},
+		{
+			name: "vebus holds its ESS setpoint",
+			seed: func(f *FakeBus) {
+				f.Seed(DefaultSystemService, PathActiveSocLimit, Float(25))
+				f.Seed(DefaultSettingsService, PathEssGridSetpoint, Float(-1000))
+			},
+			want: -1000, wantOK: true,
+		},
+		{
+			name: "vebus setpoint unreadable",
+			seed: func(f *FakeBus) {
+				f.Seed(DefaultSystemService, PathActiveSocLimit, Float(25))
+				f.SeedMissing(DefaultSettingsService, PathEssGridSetpoint)
+			},
+		},
+		{
+			name: "vebus and multi rs together",
+			seed: func(f *FakeBus) {
+				f.Seed(DefaultSystemService, PathActiveSocLimit, Float(25))
+				f.Seed(acsys0, PathEssMinimumSocLimit, Float(25))
+				f.Seed(DefaultSettingsService, PathEssGridSetpoint, Float(0))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewFakeBus()
+			tc.seed(f)
+			got, ok, err := NewClient(f, "", "", "").ReadSelfConsumeGridSetpoint(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok != tc.wantOK || (ok && got != tc.want) {
+				t.Errorf("got %v, %t; want %v, %t", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}

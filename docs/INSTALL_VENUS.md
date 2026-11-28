@@ -232,25 +232,38 @@ Deleting the file makes the executor believe nothing was ever written, so the fi
 
 ```sh
 # the binary goes to a temporary name first, so an interrupted copy never
-# leaves a half-written executable in place
+# leaves a half-written executable in place, and the new version checks the
+# configuration before it replaces the old one: an executor that rejects its
+# configuration exits without switching Dynamic ESS off
 scp dist/mimirheim-victron-executor-linux-<arch> \
     root@<gx>:/data/mimirheim-victron-executor/mimirheim-victron-executor.new
 scp -r deploy/venus-runit root@<gx>:/data/mimirheim-victron-executor/deploy/
 ssh root@<gx> 'cd /data/mimirheim-victron-executor &&
     chmod 755 mimirheim-victron-executor.new &&
+    ./mimirheim-victron-executor.new validate-config --config config.yaml &&
     mv mimirheim-victron-executor.new mimirheim-victron-executor &&
     deploy/venus-runit/install.sh &&
     svc -t /service/mimirheim-victron-executor'
 ```
 
-From a release archive on the GX itself, stop the service first so the running binary is not overwritten in place, unpack as in section 2 (the archive contains no `config.yaml`, so yours is kept), and start it again. The plan already written keeps running on the GX in the meantime.
+From a release archive on the GX itself: unpack it to a temporary directory, let the new version check the configuration, and only then stop the service, copy it into place and start it again. The archive contains no `config.yaml`, so yours is kept, and the plan already written keeps running on the GX while the service is down.
 
 ```sh
-svc -d /service/mimirheim-victron-executor
-tar -xzf mimirheim-victron-executor-<version>-linux-<arch>.tar.gz --strip-components=1 -C /data/mimirheim-victron-executor
-/data/mimirheim-victron-executor/deploy/venus-runit/install.sh
-svc -u /service/mimirheim-victron-executor
+# in a subshell, so that set -e ends the commands and not your SSH session
+(
+  set -e
+  cd /tmp && rm -rf mve-new && mkdir mve-new
+  tar -xzf mimirheim-victron-executor-<version>-linux-<arch>.tar.gz --strip-components=1 -C mve-new
+  # the new version must accept the current configuration before anything is replaced
+  mve-new/mimirheim-victron-executor validate-config --config /data/mimirheim-victron-executor/config.yaml
+  svc -d /service/mimirheim-victron-executor
+  cp -r mve-new/. /data/mimirheim-victron-executor/
+  /data/mimirheim-victron-executor/deploy/venus-runit/install.sh
+  svc -u /service/mimirheim-victron-executor
+)
 ```
+
+`set -e` stops at the first failure. If validation fails, nothing has been replaced and the old version keeps running; fix `config.yaml` and try again.
 
 `install.sh` only writes the service directory; the restart is what makes the new binary run. If a release changes `deploy/venus-runit/log-run`, the log service has to be restarted too, because multilog reads its settings only when it starts and `svc -t` does not restart it on Venus OS. Stop it by pid; its supervisor starts it again from the new script, and no log line is lost:
 

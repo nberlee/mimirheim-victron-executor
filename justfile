@@ -259,14 +259,23 @@ deploy: check build prepare
     # To a temporary name first: replacing a running binary in place is what
     # produces a half-copied executable if the transfer is interrupted.
     {{ scp }} -q "$local_binary" "{{ target }}:{{ root }}/{{ binary }}.new"
-    {{ sh }} 'chmod 755 {{ root }}/{{ binary }}.new && mv {{ root }}/{{ binary }}.new {{ root }}/{{ binary }}'
+
+    # The new binary judges the configuration before it replaces the old one.
+    # A configuration the new version refuses - a setting that became
+    # required, say - must not get as far as a restart: the executor would
+    # exit before it could switch Dynamic ESS off, and the GX would keep
+    # executing the last plan with nothing driving it.
+    echo "validating the configuration with the new binary"
+    if ! {{ sh }} 'chmod 755 {{ root }}/{{ binary }}.new && {{ root }}/{{ binary }}.new validate-config --config {{ root }}/config.yaml'; then
+        {{ sh }} 'rm -f {{ root }}/{{ binary }}.new'
+        echo "the new version does not accept {{ root }}/config.yaml; nothing was replaced. Fix local config, run 'just push-config', then deploy again." >&2
+        exit 1
+    fi
+    {{ sh }} 'mv {{ root }}/{{ binary }}.new {{ root }}/{{ binary }}'
 
     echo "copying the service scripts"
     {{ scp }} -q -r deploy/venus-runit "{{ target }}:{{ root }}/deploy/"
     {{ scp }} -q deploy/gx-probe.sh "{{ target }}:{{ root }}/deploy/"
-
-    echo "validating the configuration on the GX"
-    {{ sh }} '{{ root }}/{{ binary }} validate-config --config {{ root }}/config.yaml'
 
     log_run_before=$({{ sh }} 'sha256sum {{ root }}/service/log/run 2>/dev/null | cut -d" " -f1' || true)
 

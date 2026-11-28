@@ -53,7 +53,8 @@ The refusal is implemented at the lowest level: `Client.WriteMode` rejects any V
 | GX rebooted | the executor starts, reads its state file, finds no recent write, and applies the fallback immediately; it waits for a fresh schedule before writing anything |
 | the same solve fails part way through twice | it is written once, then left alone until the optimiser publishes a new solve; retrying it every cycle is what would switch Dynamic ESS on and off repeatedly |
 | executor crashed mid-write | the write-in-flight marker is left on disk; the next cycle, in this process or its successor, switches Dynamic ESS off before writing anything new |
-| the executor cannot start at all | whatever the reason - an unreadable state file, an HTTP address in use, a broken MQTT configuration - it switches Dynamic ESS off and exits rather than leave it executing with nothing driving it |
+| the executor cannot start at all | an unreadable state file, an HTTP address in use, an MQTT client that cannot be built: it switches Dynamic ESS off and exits rather than leave it executing with nothing driving it |
+| the configuration is invalid | the executor exits **without** touching Dynamic ESS, because it cannot know whether it is in dry run, under a manual override, or configured to leave the mode alone. The last plan keeps running until its windows end. `just deploy` therefore validates the configuration with the new binary before replacing the old one, and refuses to deploy a version that would reject it; by hand, run `validate-config` with the new binary first (see docs/INSTALL_VENUS.md, section 9) |
 | D-Bus write fails before anything changed | mode 4 is not set, the failure is logged, `/healthz` reports unhealthy |
 | D-Bus write fails part way through | the same, and Dynamic ESS is switched off immediately rather than after `stale_after`, because the schedule on the GX is now a mixture of the new plan, one inactive window and the old plan (`victron.disable_on_partial_write`). That same solve is then not written again until the optimiser publishes a new one |
 | VRM mode found active | nothing is written, unhealthy status |
@@ -115,6 +116,7 @@ Steps the optimiser makes the battery the zero-exchange enforcer of are written 
 - The battery may end the window off-plan. The controller has no target there; it follows the grid meter. Every cycle re-reads the measured SOC and the optimiser re-plans every 15 minutes, which bounds how far that goes.
 - `battery.min_soc` and `battery.max_soc` are not enforced inside the window. Only the ESS minimum SOC and 100% are. That is why the executor uses zero exchange only when it can read an ESS floor at or above `battery.min_soc - policy.soc_tolerance_pct` for the device Dynamic ESS drives (an ambiguous or missing floor disables it), and only with `battery.max_soc: 100`.
 - The Dynamic ESS charge and discharge limits (`BatteryChargeLimit`, `BatteryDischargeLimit`) and the grid limits are not applied in SELFCONSUME. The bounds are DVCC, the BMS current limits and the inverter rating.
+- On VE.Bus the window holds the grid at the ESS grid setpoint, not at zero, so zero exchange is used there only when that setpoint is within 100 W of zero. A Multi RS writes a setpoint of 0 itself.
 - The restriction bits are not applied on a Multi RS. With the setpoint at 0 the battery neither grid-charges nor exports on purpose, but nothing enforces `GRID2BAT` or `BAT2GRID` there.
 - With `default_allow_grid_feed_in: false`, DC PV surplus the battery cannot take is curtailed. AC-coupled PV is not affected.
 - An unforecast EV session is fed from the battery: Mimirheim suppresses EV load balancing while the battery is the enforcer.
@@ -123,11 +125,7 @@ If the ESS minimum SOC is lowered below `battery.min_soc - policy.soc_tolerance_
 
 Care holds and holds at the top are never self-consumed, and a flagged step the executor declines is written as `TARGETSOC`. The service logs once per solve when that happens, because it means the optimiser and the executor disagree.
 
-Rollout order:
-
-1. Ship the executor. Without flags in the schedule it does nothing.
-2. Fix Mimirheim's arbitration first (`~/repo/mimirheim/docs/HANDOFF-zero-exchange-arbitration.md`). Today its battery headroom ignores SOC, so a full battery stays the enforcer. Every step the executor then declines has no enforcer at all, where with the capability off the Enphase would have been one.
-3. Only then switch on `batteries.<name>.capabilities.zero_exchange` in Mimirheim.
+Zero exchange is switched on in Mimirheim, with `batteries.<name>.capabilities.zero_exchange`, not here; without flags in the schedule the executor writes only target-SOC windows. Use a Mimirheim release whose zero-exchange arbitration takes the battery's state of charge into account: with an older one a full battery can stay the enforcer, the executor declines those steps, and they then have no zero-exchange enforcer at all.
 
 ## What remains enforced by Victron
 

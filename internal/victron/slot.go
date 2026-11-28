@@ -109,6 +109,12 @@ const MaxBatteryPowerLimitKW = 9999.9
 // when a plan would aim below it.
 const PathActiveSocLimit = "/Control/ActiveSocLimit"
 
+// PathEssGridSetpoint is the ESS grid setpoint of a VE.Bus system, in W on
+// the settings service. A SELFCONSUME window on VE.Bus clears the Dynamic ESS
+// setpoint override and leaves the grid at this value (dynamicess.py,
+// VebusDevice.self_consume), so it is what zero exchange actually holds there.
+const PathEssGridSetpoint = "/Settings/CGwacs/AcPowerSetPoint"
+
 // PathDynamicEssMinimumSoc is where venus-dynamicess publishes the ESS minimum
 // state of charge of the device it selected (dynamicess.py, _set_device and
 // the /DynamicEss/MinimumSoc output). It is only set while Dynamic ESS is

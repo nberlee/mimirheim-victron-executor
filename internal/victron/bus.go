@@ -210,6 +210,49 @@ func (c *Client) ReadEssMinimumSoc(ctx context.Context) (float64, bool, error) {
 	return candidates[0], true, nil
 }
 
+// ReadSelfConsumeGridSetpoint returns the grid setpoint, in W, that a
+// SELFCONSUME window holds on this system, and whether it could be
+// established.
+//
+// The controller behaves differently per device. On a Multi RS
+// (MultiRsDevice.self_consume) the window writes /Ess/AcPowerSetpoint = 0, so
+// it holds the grid at zero. On VE.Bus (VebusDevice.self_consume) it clears
+// the setpoint override and lets plain ESS run with the user's own grid
+// setpoint, which may be anything: with -1000 W the battery exports a
+// kilowatt in a window the optimiser meant to hold at zero, and the
+// restriction bits do not stop it. Which device Dynamic ESS drives is told
+// apart the way ReadEssMinimumSoc does: acsystem services mean Multi RS,
+// /Control/ActiveSocLimit without them means VE.Bus, and both at once cannot
+// be told apart.
+func (c *Client) ReadSelfConsumeGridSetpoint(ctx context.Context) (float64, bool, error) {
+	services, err := c.bus.ListServices(ctx, AcSystemServicePrefix)
+	if err != nil {
+		return 0, false, err
+	}
+	_, vebus, err := c.readSocLimit(ctx, DefaultSystemService, PathActiveSocLimit)
+	if err != nil {
+		return 0, false, err
+	}
+	switch {
+	case len(services) > 0 && vebus:
+		return 0, false, nil
+	case len(services) > 0:
+		return 0, true, nil
+	}
+	v, err := c.bus.GetValue(ctx, c.settingsService, PathEssGridSetpoint)
+	if err != nil {
+		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNoSuchPath) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	f, ok := v.AsFloat()
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false, nil
+	}
+	return f, true, nil
+}
+
 // essFloorAgreement is how far two candidate ESS floors may differ and still
 // count as the same floor.
 const essFloorAgreement = 0.01

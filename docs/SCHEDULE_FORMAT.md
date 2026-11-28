@@ -34,23 +34,26 @@ A complete example is [examples/schedule-generic.json](../examples/schedule-gene
 
 | field | required | meaning |
 | ----- | -------- | ------- |
-| `solve_time_utc` | yes | when the plan was made, RFC 3339. Freshness is measured from this, never from when the message arrived: a retained message replayed hours later is judged by its real age. `triggered_at_utc` is accepted instead when `solve_time_utc` is absent. A payload with neither is refused. |
+| `solve_time_utc` | yes | when the plan was made, RFC 3339. Freshness is measured from this, never from when the message arrived: a retained message replayed hours later is judged by its real age. `triggered_at_utc` is accepted as the solve time when `solve_time_utc` is absent, but it is not used to place steps (see below). A payload with neither is refused. |
 | `solve_status` | yes | the optimiser's verdict. It must be one of `policy.accepted_solve_statuses` (by default `optimal` and `feasible`). |
 | `steps` | yes | the plan, see below. |
 | `step_seconds` | no | the step length for steps without `duration_seconds`. Default `victron.schedule_step_seconds` (900). |
 | `horizon_start_utc` | no | the start of step 0, for steps that carry no timestamp of their own. Without it, step 0 starts at `solve_time_utc` floored to the step length. |
+
+**Step timestamps: all or nothing.** Either every step carries `start_utc`, or none does. When the first step has one, a later step without one is refused rather than placed by position. When none has one, the steps are placed by position from `horizon_start_utc`, or failing that from `solve_time_utc`; `triggered_at_utc` alone is not enough to place them, and such a payload is refused with `schedule_has_no_time_anchor`.
 
 ### Per step
 
 | field | required | meaning |
 | ----- | -------- | ------- |
 | `battery_kw` | yes | the planned battery power in kW. **Positive is discharging** (the battery produces power), negative is charging. Set `mimirheim.sign_convention: positive_charge` if your optimiser uses the opposite sign. |
-| `start_utc` | recommended | the start of the step, RFC 3339. Steps are sorted by start time and must not overlap. Without it, the start is derived from `horizon_start_utc` or `solve_time_utc` and the step's position. |
+| `start_utc` | recommended | the start of the step, RFC 3339. Steps are sorted by start time and must not overlap. See *all or nothing* above. |
 | `duration_seconds` | no | the length of the step; defaults to `step_seconds`. |
 | `grid_export_kw` | no | planned export to the grid. A discharging step that exports becomes an export window with grid feed-in allowed, and the battery's share of it is checked against `policy.allow_battery_export`. Without it, a discharge is treated as covering the house. |
 | `grid_import_kw` | no | planned import from the grid. On a charging step it is how the executor tells grid charging from solar charging, for `policy.allow_grid_charge`. |
 | `soc` or `target_soc` | no | the state of charge in **percent** the optimiser expects at the end of the step. When present, the executor follows it where its own projection drifts; see [ARCHITECTURE.md](ARCHITECTURE.md#soc-conversion). |
-| `price_import_eur_per_kwh`, `price_export_eur_per_kwh`, `confidence` | no | carried into `/last-plan` for reference; they do not change what is written. |
+| `price_import_eur_per_kwh` | no | shown per step in `/last-plan`; it does not change what is written. |
+| `price_export_eur_per_kwh`, `confidence` | no | accepted and ignored. |
 
 The executor projects the state of charge itself, from the battery's measured SOC and `battery_kw`. You do not have to send a SOC trajectory, but if you do, it is used to stop small modelling differences (capacity, efficiency) from accumulating over the horizon.
 
@@ -58,19 +61,31 @@ The executor projects the state of charge itself, from the battery's measured SO
 
 A rejected schedule is not written. The plan already on the GX keeps running until it is older than `policy.stale_after`, and then the fail-safe switches Dynamic ESS off. The reason is in the log and in `/state` as `last_reject_reason`.
 
+Reasons that come from the schedule itself:
+
 | reason | cause |
 | ------ | ----- |
+| `schedule_unparsable` | the JSON cannot be read, it has no steps, a step has no battery power, a step has a duration of zero or less, or a later step lacks the timestamp the first one has |
+| `schedule_has_no_time_anchor` | the payload has no `solve_time_utc` (or `triggered_at_utc`), or its steps cannot be placed in time (see *all or nothing* above) |
 | `solve_status_not_accepted` | `solve_status` is not in `policy.accepted_solve_statuses` |
-| `solve_time_missing` | no `solve_time_utc` or `triggered_at_utc` |
 | `schedule_stale` | `solve_time_utc` is older than `policy.stale_after` |
 | `schedule_in_the_future` | `solve_time_utc` or the first step lies further in the future than `policy.schedule_time_tolerance`; check the clocks |
-| `schedule_empty`, `schedule_exhausted` | the plan is empty, or every step has already ended |
+| `schedule_exhausted` | every step has already ended |
 | `horizon_too_short` | the plan reaches less than `policy.min_schedule_horizon` ahead |
-| `step_duration_invalid`, `steps_not_monotonic` | a step has no positive duration, no start, or overlaps the previous one |
+| `steps_not_monotonic` | a step overlaps the previous one |
 | `battery_power_exceeds_limit` | a step still ahead charges or discharges faster than `battery.max_charge_kw` / `max_discharge_kw` plus `battery.power_tolerance_kw` |
 | `grid_charge_not_allowed`, `battery_export_not_allowed` | a step charges from the grid or exports from the battery while `policy.allow_grid_charge` or `policy.allow_battery_export` forbids it |
-| `schedule_unparsable` | the JSON cannot be read, or a step has no battery power |
 | `conversion_failed` | the projected state of charge leaves `battery.min_soc` .. `battery.max_soc` by more than `policy.soc_tolerance_pct`; set `policy.clamp_soc: true` to clamp instead |
+
+Reasons that come from the state of the GX rather than the schedule, so the same schedule may be written on a later cycle:
+
+| reason | cause |
+| ------ | ----- |
+| `no_schedule_received` | nothing has arrived on the schedule topic since the start |
+| `starting_soc_unavailable` | the measured state of charge cannot be read, and the schedule offers no predicted one to start from |
+| `write_failed` | a D-Bus write or read-back failed, or the state file could not be updated before writing |
+| `write_unaccounted_for` | an earlier write was never recorded as finished; Dynamic ESS is switched off before anything new is written |
+| `solve_already_partially_written` | this solve already failed part way through once, and is not written again until a new solve arrives |
 
 ## Mimirheim's shape
 

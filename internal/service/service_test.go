@@ -48,7 +48,12 @@ type fakeVictron struct {
 	// unchangedAfterFirst makes every apply after the first report that all
 	// slots already matched, the way a real re-apply of the same plan does.
 	unchangedAfterFirst bool
-	successfulApplies   int
+	// selfConsumeSetpointW is the grid setpoint a SELFCONSUME window holds,
+	// 0 by default as on a Multi RS; selfConsumeSetpointUnknown makes it
+	// unreadable.
+	selfConsumeSetpointW       float64
+	selfConsumeSetpointUnknown bool
+	successfulApplies          int
 }
 
 func (f *fakeVictron) Live() bool { return f.live }
@@ -63,6 +68,13 @@ func (f *fakeVictron) ReadActualSoc(ctx context.Context) (float64, bool, error) 
 
 func (f *fakeVictron) ReadMode(context.Context) (victron.Mode, bool, error) {
 	return f.mode, true, nil
+}
+
+func (f *fakeVictron) ReadSelfConsumeGridSetpoint(context.Context) (float64, bool, error) {
+	if f.selfConsumeSetpointUnknown {
+		return 0, false, nil
+	}
+	return f.selfConsumeSetpointW, true, nil
 }
 
 func (f *fakeVictron) ReadEssMinimumSoc(context.Context) (float64, bool, error) {
