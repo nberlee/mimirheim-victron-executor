@@ -171,15 +171,6 @@ Two assumptions turned out to be **wrong**, and the code was changed:
 
 And one thing the hardware confirmed as a real problem rather than a theoretical one: `BatteryChargeLimit` and `BatteryDischargeLimit` both read `-1.0`, the registered default, on a system that had run VRM Dynamic ESS before.
 
-## Still not validated
-
-These need a system with a battery and an inverter actually attached, not a demo one:
-
-- that the controller ramps the state of charge linearly towards `TargetSoc` across a merged window, rather than reaching it early and idling;
-- what charge and discharge rates it really asks for, and how they compare with the plan;
-- that a schedule which climbs to 100% and holds there actually balances the pack, including how the BMS reports the last few percent;
-- that `/data/rc.local` runs early enough to re-create the `/service` symlink after a firmware update.
-
 ## Before going live
 
 1. Run with `victron.dry_run: true` for a day and read the logs. Every applied plan logs the solve time, the number of slots, the first and last window, the starting SOC and the final target.

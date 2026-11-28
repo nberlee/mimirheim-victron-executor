@@ -207,7 +207,7 @@ A capacity mismatch makes every target drift. A minimum SOC on the GX above the 
 
 ## Tested on
 
-The D-Bus writer and the stock controller's behaviour are verified on real hardware; the details, and what is still open, are in [docs/SAFETY.md](docs/SAFETY.md#what-has-been-confirmed-on-hardware).
+The D-Bus writer and the stock controller's behaviour are verified on real hardware; the details are in [docs/SAFETY.md](docs/SAFETY.md#what-has-been-confirmed-on-hardware).
 
 | GX | Venus OS | inverter | battery |
 | -- | -------- | -------- | ------- |
