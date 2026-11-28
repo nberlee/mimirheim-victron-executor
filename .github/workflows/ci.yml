@@ -16,7 +16,11 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          # The newest stable Go, not the minimum in go.mod: go.mod says what
+          # the code needs (1.26.0), and building with that exact release
+          # would ship binaries without the later security fixes.
+          go-version: stable
+          check-latest: true
 
       - name: gofmt, go vet, go test
         run: make check

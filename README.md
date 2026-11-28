@@ -234,7 +234,7 @@ make build        # linux/amd64, linux/arm64 and linux/arm/v7 binaries in dist/
 just --list       # the deployment recipes
 ```
 
-`make` builds and tests; `just` deploys to a GX. No cgo, three dependencies (paho MQTT, godbus, yaml), Go 1.26. Pushing a `v*` tag builds the binaries and publishes a GitHub release. Security problems: see [SECURITY.md](SECURITY.md).
+`make` builds and tests; `just` deploys to a GX. No cgo, three dependencies (paho MQTT, godbus, yaml). Needs Go 1.26 or newer; CI and releases build with the newest stable Go. Pushing a `v*` tag builds the binaries and publishes a GitHub release. Security problems: see [SECURITY.md](SECURITY.md).
 
 ## License
 
