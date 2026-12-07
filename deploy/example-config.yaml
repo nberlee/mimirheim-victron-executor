@@ -185,6 +185,19 @@ policy:
   # How often freshness is re-checked and the plan re-applied.
   reevaluate_interval: "1m"
 
+  # Finish a climb to battery.max_soc that the plan already intends. Near
+  # full the BMS limits the charge current, but the optimiser assumes full
+  # power to the top. It plans the remainder into one quarter-hour and
+  # re-plans it every solve behind idle windows, so the pack charges in short
+  # bursts and never gets full (for a Lynx shunt: never syncs). With this on,
+  # once the measured SOC is >= from_soc and the plan reaches max_soc within
+  # lookahead without discharging first, every step up to that arrival is
+  # written as a charge to max_soc. See docs/SAFETY.md.
+  top_off:
+    enabled: false
+    from_soc: 97.0
+    lookahead: "4h"
+
   # Battery care - the periodic climb to 100% that keeps a lithium pack's
   # cells balanced - is the optimiser's job, not this executor's. Mimirheim
   # plans it inside the solve, so the cost of reaching the top is traded off

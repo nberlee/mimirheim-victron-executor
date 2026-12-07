@@ -206,6 +206,33 @@ type Policy struct {
 	// ReevaluateInterval is how often the executor re-checks freshness and
 	// re-applies the current plan.
 	ReevaluateInterval Duration `yaml:"reevaluate_interval"`
+	// TopOff finishes a climb to battery.max_soc that the plan already
+	// intends. See TopOff.
+	TopOff TopOff `yaml:"top_off"`
+}
+
+// TopOff configures how the last few percent below full are executed.
+//
+// The optimiser models the battery as accepting full power up to the top.
+// Most chemistries do not: near full the BMS cuts the charge current to a
+// trickle, and a shunt such as the Lynx only reports 100% after it has seen
+// the absorption voltage for a while. A plan that budgets the remainder into
+// one quarter-hour therefore arrives short, and the next solve schedules the
+// rest again behind a few idle windows. Executed literally, the battery
+// charges for a quarter-hour, sags back while idle, and never gets full.
+//
+// With top-off on, once the measured state of charge is at or above FromSoc
+// and the plan reaches battery.max_soc within Lookahead without discharging
+// first, every step up to that arrival is written as a charge to
+// battery.max_soc. The battery keeps charging at whatever it accepts until it
+// is really full; the plan after the arrival is executed unchanged.
+type TopOff struct {
+	Enabled bool `yaml:"enabled"`
+	// FromSoc is the measured state of charge, in percent, from which a
+	// planned climb to full is started at once and not interrupted.
+	FromSoc float64 `yaml:"from_soc"`
+	// Lookahead is how far ahead the planned arrival at full may lie.
+	Lookahead Duration `yaml:"lookahead"`
 }
 
 // State configures the state file.
@@ -278,6 +305,11 @@ func Default() Config {
 			ClampSoc:               false,
 			SocTolerancePct:        2.0,
 			ReevaluateInterval:     Duration(time.Minute),
+			TopOff: TopOff{
+				Enabled:   false,
+				FromSoc:   97,
+				Lookahead: Duration(4 * time.Hour),
+			},
 		},
 		State:   State{Path: "/data/mimirheim-victron-executor/state.json"},
 		HTTP:    HTTP{Listen: "127.0.0.1:8097", Enabled: true},
@@ -355,6 +387,7 @@ func (c *Config) Validate() error {
 		"battery.power_tolerance_kw":   c.Battery.PowerToleranceKW,
 		"policy.idle_threshold_kw":     c.Policy.IdleThresholdKW,
 		"policy.soc_tolerance_pct":     c.Policy.SocTolerancePct,
+		"policy.top_off.from_soc":      c.Policy.TopOff.FromSoc,
 	} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			add("%s must be a finite number", name)
@@ -501,6 +534,14 @@ func (c *Config) Validate() error {
 	}
 	if c.Policy.SocTolerancePct < 0 || c.Policy.SocTolerancePct > 50 {
 		add("policy.soc_tolerance_pct must be in [0, 50]")
+	}
+	if c.Policy.TopOff.Enabled {
+		if c.Policy.TopOff.FromSoc <= c.Battery.MinSoc || c.Policy.TopOff.FromSoc >= c.Battery.MaxSoc {
+			add("policy.top_off.from_soc must lie between battery.min_soc and battery.max_soc")
+		}
+		if c.Policy.TopOff.Lookahead.D() <= 0 || c.Policy.TopOff.Lookahead.D() > 24*time.Hour {
+			add("policy.top_off.lookahead must be positive and at most 24h")
+		}
 	}
 	if c.Policy.MinScheduleHorizon.D() > 48*time.Hour {
 		add("policy.min_schedule_horizon must not exceed 48h")

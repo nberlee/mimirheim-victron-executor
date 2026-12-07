@@ -270,10 +270,10 @@ func cmdPlan(args []string, stdout, stderr io.Writer, dryRun bool) error {
 	}
 
 	soc := *socFlag
-	socSource := "flag:--soc"
+	socSource := scheduler.StartSocOperator
 	if soc < 0 {
 		if v, ok := scheduler.PredictedStartSoc(sch, now, cfg.Battery, cfg.Victron.BatteryCapacityKWh); ok {
-			soc, socSource = v, "schedule:predicted"
+			soc, socSource = v, scheduler.StartSocPredicted
 		} else {
 			return errors.New("no starting state of charge: pass --soc, or use a schedule that predicts one")
 		}
@@ -373,6 +373,10 @@ func printPlan(w io.Writer, plan scheduler.Plan, sch mimirheim.Schedule, now tim
 	}
 	if plan.ZeroExchangeDisabledReason != "" {
 		fmt.Fprintf(w, "zero exchange not used: %s\n", plan.ZeroExchangeDisabledReason)
+	}
+	if plan.TopOffUntil != nil {
+		fmt.Fprintf(w, "top-off: %d steps charge to full without a break until %s\n",
+			plan.TopOffSteps, plan.TopOffUntil.Format(time.RFC3339))
 	}
 	for _, warn := range plan.Warnings {
 		fmt.Fprintf(w, "warning: %s\n", warn)

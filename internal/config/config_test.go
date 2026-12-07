@@ -258,3 +258,39 @@ func TestGridLimitZeroIsExplicit(t *testing.T) {
 		t.Errorf("grid_export_limit_kw = %v, want an explicit 0", cfg.Victron.GridExportLimitKW)
 	}
 }
+
+func TestTopOffValidation(t *testing.T) {
+	base := Default()
+	base.MQTT.Broker = "tcp://127.0.0.1:1883"
+	base.Victron.BatteryCapacityKWh = 10
+	base.Battery.MaxChargeKW = 5
+	base.Battery.MaxDischargeKW = 5
+	base.Victron.GridImportLimitKW = ptrF(17)
+	base.Victron.GridExportLimitKW = ptrF(17)
+	if err := base.Validate(); err != nil {
+		t.Fatalf("base config: %v", err)
+	}
+	cases := []struct {
+		name string
+		mut  func(*Config)
+		ok   bool
+	}{
+		{"disabled ignores the values", func(c *Config) { c.Policy.TopOff.FromSoc = 0 }, true},
+		{"enabled with defaults", func(c *Config) { c.Policy.TopOff.Enabled = true }, true},
+		{"from_soc at max", func(c *Config) { c.Policy.TopOff.Enabled = true; c.Policy.TopOff.FromSoc = 100 }, false},
+		{"from_soc at min", func(c *Config) { c.Policy.TopOff.Enabled = true; c.Policy.TopOff.FromSoc = c.Battery.MinSoc }, false},
+		{"zero lookahead", func(c *Config) { c.Policy.TopOff.Enabled = true; c.Policy.TopOff.Lookahead = 0 }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.mut(&c)
+			err := c.Validate()
+			if (err == nil) != tc.ok {
+				t.Errorf("validate = %v, want ok=%t", err, tc.ok)
+			}
+		})
+	}
+}
+
+func ptrF(v float64) *float64 { return &v }

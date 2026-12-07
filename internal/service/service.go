@@ -523,6 +523,7 @@ func (s *Service) evaluate(parent context.Context) {
 		"dropped_past_steps", plan.DroppedPastSteps,
 		"slots", len(plan.Slots),
 		"zero_exchange_slots", plan.ZeroExchangeSlots,
+		"top_off_steps", plan.TopOffSteps,
 		"slots_written", res.SlotsWritten,
 		"slots_cleared", res.SlotsCleared,
 		"slots_skipped", res.SlotsSkipped,
@@ -887,8 +888,8 @@ func (s *Service) batteryLimit(kw float64) float64 {
 
 // startSoc sources.
 const (
-	socSourceDBus     = "dbus:actual"
-	socSourceSchedule = "schedule:predicted"
+	socSourceDBus     = scheduler.StartSocMeasured
+	socSourceSchedule = scheduler.StartSocPredicted
 )
 
 // startSoc returns the state of charge the projection starts from.

@@ -454,6 +454,7 @@ schedule: require-host
         def t: sub("\\.[0-9]+"; "") | fromdateiso8601;
         def window:
             if .zero_exchange then "zero-exchange"
+            elif .top_off then "targetsoc (top-off)"
             elif (.zero_exchange_declined // "") != "" then "targetsoc (zero-exchange declined: \(.zero_exchange_declined))"
             else (["targetsoc", "selfconsume", "probattery", "progrid"][.strategy] // "strategy \(.strategy)")
             end;

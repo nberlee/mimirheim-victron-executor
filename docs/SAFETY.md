@@ -109,6 +109,18 @@ What that leaves here:
 - The SOC window (`battery.min_soc` .. `battery.max_soc`, widened by `policy.soc_tolerance_pct`) still applies to every window, including the ones that hold at the top. A plan that aims above `battery.max_soc` is rejected, or clamped with `policy.clamp_soc`. If the optimiser is configured to reach 100%, `battery.max_soc` must allow it.
 - `battery.max_charge_kw` still caps what any window may ask for, and the warning about the ESS minimum SOC still fires when a plan aims below the enforced floor.
 
+## Top-off finishes a climb the plan already asked for
+
+The optimiser assumes the battery takes full power right up to the top. Near full, though, the BMS cuts the charge current to a trickle, and a shunt such as a Lynx only reports 100% after it has seen the absorption voltage for a while. Each solve budgets the last percent or two into a single quarter-hour, usually with idle windows in front of it. The battery takes only a fraction of that energy, the next solve plans the remainder again, and executed literally the pack charges for a quarter-hour, sags back while idle, and never gets full.
+
+`policy.top_off` (off by default) closes that gap without deciding anything itself. It applies when the SOC measured on the GX is at or above `top_off.from_soc` and the optimiser's own predicted SOC reaches `battery.max_soc` at the end of a step that ends within `top_off.lookahead`. Every step up to that arrival must idle or charge and carry a prediction. When it applies, those steps become `TARGETSOC` windows to `battery.max_soc`. A discharge, a step flagged for zero exchange (whether or not this executor can honour the flag) or a battery-care step before the arrival means the plan wants something else first, so nothing changes. Neither does an SOC that is only the optimiser's prediction standing in for a failed GX read. Steps after the arrival are executed as planned.
+
+The decision is taken on the schedule before the SOC projection, so the steps it rewrites are never re-anchored, rejected or clamped on the way. A battery that is already full stays covered: when the shunt syncs ahead of the plan, the steps still predicted below full are held at full until the planned arrival. Otherwise the controller would discharge back down to their old targets and top-off would push it up again as soon as the measured value dipped.
+
+The step in progress is always written as its own window. `venus-dynamicess` charges at the gap divided by the time left in the window, so in a window several hours long the rate would drop to a few hundred watts. In a quarter-hour window the gap asks for more than the BMS allows, so the BMS sets the current.
+
+What it costs: the last few percent are drawn a little earlier than the optimiser placed them, at most `100 - from_soc` percent of the pack.
+
 ## What a zero-exchange window gives up
 
 Steps the optimiser makes the battery the zero-exchange enforcer of are written as `SELFCONSUME` (see [ARCHITECTURE.md](ARCHITECTURE.md#zero-exchange-windows)). That trades plan fidelity for grid fidelity, and on a Multi RS it gives up more than the name suggests:

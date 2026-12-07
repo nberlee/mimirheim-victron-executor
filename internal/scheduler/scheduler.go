@@ -88,6 +88,9 @@ type ProjectedStep struct {
 	// was stopped at the ESS minimum or at full, which is where the
 	// self-consuming battery physically stops.
 	Saturated bool `json:"saturated,omitempty"`
+	// TopOff marks a step rewritten as a charge to battery.max_soc because
+	// the plan climbs to full shortly anyway. See applyTopOff.
+	TopOff bool `json:"top_off,omitempty"`
 }
 
 // Reasons recorded in ProjectedStep.ZeroExchangeDeclined.
@@ -182,6 +185,11 @@ type Plan struct {
 	// zero exchange but this plan cannot use it at all.
 	ZeroExchangeDisabledReason string `json:"zero_exchange_disabled_reason,omitempty"`
 
+	// TopOffSteps counts the steps rewritten by policy.top_off, and
+	// TopOffUntil is the end of the last of them.
+	TopOffSteps int        `json:"top_off_steps,omitempty"`
+	TopOffUntil *time.Time `json:"top_off_until,omitempty"`
+
 	Warnings []Warning `json:"warnings,omitempty"`
 }
 
@@ -243,7 +251,8 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 	zeroExchange, reason := zeroExchangeGate(sch, opt)
 	plan.ZeroExchangeDisabledReason = reason
 
-	projected, warnings, err := project(steps, opt, zeroExchange)
+	topOff := topOffUntil(steps, opt)
+	projected, warnings, err := project(steps, opt, zeroExchange, topOff)
 	if err != nil {
 		return plan, err
 	}
@@ -251,6 +260,10 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 	plan.Steps = projected
 	plan.ProjectedSteps = len(projected)
 	for _, ps := range projected {
+		if ps.TopOff {
+			plan.TopOffSteps++
+			plan.TopOffUntil = topOff
+		}
 		if ps.ZeroExchange {
 			plan.ZeroExchangeSteps++
 		}
@@ -494,7 +507,10 @@ func catchUpKW(deltaPct float64, d time.Duration, opt Options) float64 {
 
 // project walks the horizon, integrating the battery power into a state of
 // charge trajectory and deciding the Victron window parameters per step.
-func project(steps []mimirheim.Step, opt Options, zeroExchange bool) ([]ProjectedStep, []Warning, error) {
+//
+// Steps that end at or before topOff, when it is set, are written as a charge
+// to battery.max_soc and skip everything else; see topOffUntil.
+func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *time.Time) ([]ProjectedStep, []Warning, error) {
 	var warnings []Warning
 	out := make([]ProjectedStep, 0, len(steps))
 
@@ -521,6 +537,21 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool) ([]Projecte
 			if effective <= 0 {
 				continue
 			}
+		}
+
+		if topOff != nil && !s.End().After(*topOff) {
+			// topOffUntil has already established that this step idles or
+			// charges and is neither a zero-exchange nor a care-hold step,
+			// so none of the handling below applies to it. Its target is
+			// fixed for the whole solve, which keeps the window from moving
+			// between evaluations.
+			ps.SocEnd = opt.Battery.MaxSoc
+			ps.Intent = IntentCharge
+			ps.TopOff = true
+			ps.Strategy, ps.Restrictions, ps.AllowGridFeedIn = window(ps, s, opt)
+			soc = ps.SocEnd
+			out = append(out, ps)
+			continue
 		}
 
 		// Whether this step is the dwell of a battery-care hold or the climb
@@ -693,6 +724,105 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool) ([]Projecte
 		})
 	}
 	return out, warnings, nil
+}
+
+// Where Options.StartSoc came from. Top-off acts only on a measured value.
+const (
+	// StartSocMeasured is the state of charge the GX reports.
+	StartSocMeasured = "dbus:actual"
+	// StartSocOperator is a value the operator passed to print-plan or
+	// dry-run on the command line.
+	StartSocOperator = "flag:--soc"
+	// StartSocPredicted is the optimiser's own prediction, used when the GX
+	// value is unavailable.
+	StartSocPredicted = "schedule:predicted"
+)
+
+// plannedFullTolerancePct is how far below battery.max_soc the optimiser's
+// own predicted state of charge may be and still count as a planned arrival
+// at full. It absorbs the kWh-to-percent conversion, nothing more: a plan
+// that parks the battery at 99.9% did not ask for 100%.
+const plannedFullTolerancePct = 0.01
+
+// topOffUntil decides whether policy.top_off applies to this schedule, and
+// returns the end of the step at which the optimiser plans to arrive at
+// battery.max_soc, or nil. Every step that ends at or before it is written as
+// a charge to battery.max_soc. See config.TopOff for why.
+//
+// It is decided on the schedule itself, before the projection, for three
+// reasons. The arrival must be the optimiser's intent - its own predicted
+// state of charge - not a projection that a clamp or a tolerance happened to
+// push near the top. Early charging moves the measured state of charge away
+// from what the optimiser predicted for the steps in between, and the
+// projection must not reject or re-anchor steps that are about to be
+// rewritten anyway. And the flags that rule a step out - zero exchange, a care
+// hold - are the optimiser's, whatever this executor later does with them.
+//
+// It applies only when:
+//
+//   - the starting state of charge is measured (or given by the operator),
+//     never the optimiser's own prediction standing in for a GX read;
+//   - that value is at or above top_off.from_soc;
+//   - the optimiser's predicted state of charge reaches battery.max_soc at
+//     the end of a step that ends within top_off.lookahead;
+//   - every step up to and including that one idles or charges, carries a
+//     prediction, and is neither flagged for zero exchange nor part of a care
+//     hold;
+//   - and something along the way is below full - the measured value, or a
+//     prediction before the arrival - or the arrival step itself still
+//     charges.
+//
+// The last condition covers a battery that is already full, which is not a
+// reason to stop. When a shunt syncs to 100% ahead of the plan, the steps
+// still predicted below full would otherwise be written at their old targets
+// and the controller would discharge back down to them, only for top-off to
+// restore 100% as soon as the measured value dipped. Holding at full until
+// the planned arrival keeps the target where the plan is headed anyway.
+//
+// So the executor never decides to fill the battery; it only refuses to stop
+// and start on the way to a full battery the plan asked for.
+func topOffUntil(steps []mimirheim.Step, opt Options) *time.Time {
+	cfg := opt.Policy.TopOff
+	if !cfg.Enabled || opt.CapacityKWh <= 0 {
+		return nil
+	}
+	if opt.StartSocSource != StartSocMeasured && opt.StartSocSource != StartSocOperator {
+		return nil
+	}
+	full := opt.Battery.MaxSoc
+	if opt.StartSoc < cfg.FromSoc {
+		return nil
+	}
+	horizon := opt.Now.Add(cfg.Lookahead.D())
+	belowFull := opt.StartSoc < full-plannedFullTolerancePct
+	for _, s := range steps {
+		if s.End().After(horizon) {
+			return nil
+		}
+		intent := classify(s, opt)
+		if intent != IntentIdle && intent != IntentCharge {
+			return nil
+		}
+		if s.ZeroExchangeEnforced() || s.CareTargetKWh != nil {
+			return nil
+		}
+		predicted, ok := s.PredictedSocPercent(opt.CapacityKWh)
+		if !ok || math.IsNaN(predicted) || math.IsInf(predicted, 0) {
+			return nil
+		}
+		if predicted >= full-plannedFullTolerancePct {
+			// A full battery entering a planned charge is covered too:
+			// integrated from a measured 100%, the rest of that charge
+			// would project past the maximum and could reject the plan.
+			if !belowFull && intent != IntentCharge {
+				return nil
+			}
+			end := s.End()
+			return &end
+		}
+		belowFull = true
+	}
+	return nil
 }
 
 // socDelta returns the state of charge change, in percent, that batteryKW
@@ -951,6 +1081,8 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 		steps      int
 		zero       bool
 		reanchored bool
+		topOff     bool
+		standalone bool
 	}
 	var groups []group
 	for _, s := range steps {
@@ -977,9 +1109,22 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			if g.reanchored || s.Reanchored {
 				sameShape = false
 			}
+			// A top-off window charges at the gap divided by the time left
+			// in the window, so the step in progress keeps its own short
+			// window: merged into a long one, the rate would be a trickle
+			// even when the battery could take more.
+			if g.topOff != s.TopOff || g.standalone || (s.TopOff && s.InProgress) {
+				sameShape = false
+			}
 			contiguous := !s.Start.After(g.end)
 			samePower := math.Abs(g.power-s.BatteryKW) <= powerTolerance
 			if g.zero && s.ZeroExchange {
+				sameShape = g.strategy == s.Strategy && g.restrict == s.Restrictions && g.feedIn == s.AllowGridFeedIn
+				samePower = true
+			}
+			// Top-off steps all ask for full and nothing else, so their
+			// planned power and hold shape no longer matter.
+			if g.topOff && s.TopOff && !g.standalone && !s.InProgress {
 				sameShape = g.strategy == s.Strategy && g.restrict == s.Restrictions && g.feedIn == s.AllowGridFeedIn
 				samePower = true
 			}
@@ -997,6 +1142,7 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			flat: flatHold(s), inCareHold: s.InCareHold, careDwell: s.CareDwell,
 			socStart: s.SocStart, steps: 1, zero: s.ZeroExchange,
 			reanchored: s.Reanchored,
+			topOff:     s.TopOff, standalone: s.TopOff && s.InProgress,
 		})
 	}
 
