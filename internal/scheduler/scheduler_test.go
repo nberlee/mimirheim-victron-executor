@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -678,12 +679,18 @@ func TestASlowDriftDoesNotAccumulateInsideOneHold(t *testing.T) {
 // to be exactly flat, however small the shortfall looks.
 func TestATinyShortfallStillGetsItsOwnWindow(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 99.9
+	opt.StartSoc = 99.95
 	opt.Policy.ClampSoc = true
 
-	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	// The first step stays where the battery is and always gets a window of
+	// its own, so the arrival is on the second step, where only flatness can
+	// keep it apart. The shortfall is inside the drift tolerance on purpose.
+	sch := steps(30*time.Minute, 0, 0, 0, 0, 0)
 	for i := range sch.Steps {
 		v := opt.CapacityKWh // 100%
+		if i == 0 {
+			v = opt.StartSoc / 100 * opt.CapacityKWh
+		}
 		sch.Steps[i].PredictedSocKWh = &v
 	}
 
@@ -691,18 +698,18 @@ func TestATinyShortfallStillGetsItsOwnWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(plan.Slots) < 2 {
-		t.Fatalf("the 0.1%% arrival was merged into the hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
+	if len(plan.Slots) < 3 {
+		t.Fatalf("the 0.05%% arrival was merged into the hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
 	}
-	if plan.Slots[0].Duration != 30*time.Minute {
-		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[0].Duration)
+	if plan.Slots[1].Duration != 30*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[1].Duration)
 	}
-	if got := plan.Slots[1].Duration; got != 90*time.Minute {
+	if got := plan.Slots[2].Duration; got != 90*time.Minute {
 		t.Errorf("the hold lasts %s, want the 1h30m left after the arrival", got)
 	}
-	for i, s := range plan.Slots {
+	for i, s := range plan.Slots[1:] {
 		if math.Abs(s.TargetSoc-100) > 1e-9 {
-			t.Errorf("slot %d target = %.4f%%, want 100%%", i, s.TargetSoc)
+			t.Errorf("slot %d target = %.4f%%, want 100%%", i+1, s.TargetSoc)
 		}
 	}
 }
@@ -723,8 +730,11 @@ func TestABelowTheTopASmallDriftStillMerges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(plan.Slots) != 1 {
-		t.Errorf("a drift of a twentieth of a percent in mid range split into %d slots: %+v", len(plan.Slots), plan.Slots)
+	// The first step starts from the measurement and is always a window of
+	// its own (see TestAPlannedHoldDoesNotFollowSocJitter). Everything after
+	// it drifts by a few hundredths of a percent and must stay one window.
+	if len(plan.Slots) != 2 || plan.Slots[1].Duration != 90*time.Minute {
+		t.Errorf("a drift of a few hundredths of a percent in mid range split into %d slots: %+v", len(plan.Slots), plan.Slots)
 	}
 }
 
@@ -743,10 +753,16 @@ func TestAHoldBelowTheTopKeepsItsDwell(t *testing.T) {
 	opt.Battery.MaxSoc = 100 // the executor's ceiling, well above the hold
 	opt.Policy.ClampSoc = true
 
-	// The optimiser holds at 99%, not at the top of the range.
-	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	// The optimiser holds at 99%, not at the top of the range. The first
+	// step stays where the battery is and always gets a window of its own,
+	// so the arrival is on the second step, where only flatness can keep it
+	// apart.
+	sch := steps(30*time.Minute, 0, 0, 0, 0, 0)
 	for i := range sch.Steps {
 		v := 99.0 / 100 * opt.CapacityKWh
+		if i == 0 {
+			v = opt.StartSoc / 100 * opt.CapacityKWh
+		}
 		sch.Steps[i].PredictedSocKWh = &v
 	}
 
@@ -754,18 +770,18 @@ func TestAHoldBelowTheTopKeepsItsDwell(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(plan.Slots) < 2 {
+	if len(plan.Slots) < 3 {
 		t.Fatalf("the 0.05%% arrival was absorbed into the hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
 	}
-	if plan.Slots[0].Duration != 30*time.Minute {
-		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[0].Duration)
+	if plan.Slots[1].Duration != 30*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs", plan.Slots[1].Duration)
 	}
-	if got := plan.Slots[1].Duration; got != 90*time.Minute {
+	if got := plan.Slots[2].Duration; got != 90*time.Minute {
 		t.Errorf("the hold lasts %s, want the 1h30m left after the arrival", got)
 	}
-	for i, s := range plan.Slots {
+	for i, s := range plan.Slots[1:] {
 		if math.Abs(s.TargetSoc-99) > 1e-9 {
-			t.Errorf("slot %d target = %.4f%%, want the 99%% the optimiser planned", i, s.TargetSoc)
+			t.Errorf("slot %d target = %.4f%%, want the 99%% the optimiser planned", i+1, s.TargetSoc)
 		}
 	}
 }
@@ -788,31 +804,38 @@ func TestADriftingCareHoldStillKeepsItsDwell(t *testing.T) {
 
 	// Sub-deadband power throughout, so every step is idle, and a predicted
 	// SOC that arrives at the target and then creeps past it.
-	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01)
+	//
+	// The first step sits just below the hold and is not part of it: the
+	// first step always gets a window of its own, so the arrival is put on
+	// the second one, where only the care marks can keep it apart.
+	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01)
 	targetKWh := target / 100 * opt.CapacityKWh
 	for i := range sch.Steps {
-		pct := target + 0.01*float64(i)
+		pct := opt.StartSoc
+		if i > 0 {
+			pct = target + 0.01*float64(i-1)
+			// Every later step is inside the hold the optimiser enforced,
+			// the second one being the step it arrives on.
+			kwh := targetKWh
+			sch.Steps[i].CareTargetKWh = &kwh
+		}
 		v := pct / 100 * opt.CapacityKWh
 		sch.Steps[i].PredictedSocKWh = &v
-		// Every step is inside the hold the optimiser enforced, the first one
-		// being the step it arrives on.
-		kwh := targetKWh
-		sch.Steps[i].CareTargetKWh = &kwh
 	}
 
 	plan, err := Build(sch, opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(plan.Slots) < 2 {
+	if len(plan.Slots) < 3 {
 		t.Fatalf("the arrival was absorbed into the drifting hold: %d slot(s), %+v", len(plan.Slots), plan.Slots)
 	}
-	if plan.Slots[0].Duration != 15*time.Minute {
-		t.Errorf("the arrival window lasts %s, want the single step that climbs to the target", plan.Slots[0].Duration)
+	if plan.Slots[1].Duration != 15*time.Minute {
+		t.Errorf("the arrival window lasts %s, want the single step that climbs to the target", plan.Slots[1].Duration)
 	}
 	// Every window after the arrival must already start at or above the
 	// target, so the controller never spends one of them climbing to it.
-	for i, s := range plan.Slots[1:] {
+	for i, s := range plan.Slots[2:] {
 		var start float64
 		for _, ps := range plan.Steps {
 			if !ps.Start.Before(s.Start) {
@@ -821,7 +844,7 @@ func TestADriftingCareHoldStillKeepsItsDwell(t *testing.T) {
 			}
 		}
 		if start < target-1e-9 {
-			t.Errorf("slot %d starts at %.4f%%, below the %.1f%% the optimiser held", i+1, start, target)
+			t.Errorf("slot %d starts at %.4f%%, below the %.1f%% the optimiser held", i+2, start, target)
 		}
 	}
 }
@@ -831,12 +854,18 @@ func TestADriftingCareHoldStillKeepsItsDwell(t *testing.T) {
 // still gets the ordinary treatment rather than an empty hold.
 func TestNoCareMetadataFallsBackToFlatness(t *testing.T) {
 	opt := baseOptions()
-	opt.StartSoc = 99.9
+	opt.StartSoc = 99.95
 	opt.Policy.ClampSoc = true
 
-	sch := steps(30*time.Minute, 0, 0, 0, 0)
+	// The first step holds where the battery is and always gets a window of
+	// its own, so the arrival is on the second step, where only flatness can
+	// keep it apart.
+	sch := steps(30*time.Minute, 0, 0, 0, 0, 0)
 	for i := range sch.Steps {
 		v := opt.CapacityKWh
+		if i == 0 {
+			v = opt.StartSoc / 100 * opt.CapacityKWh
+		}
 		sch.Steps[i].PredictedSocKWh = &v
 	}
 	plan, err := Build(sch, opt)
@@ -848,7 +877,7 @@ func TestNoCareMetadataFallsBackToFlatness(t *testing.T) {
 			t.Error("a step was marked as a care dwell although the payload declares no hold")
 		}
 	}
-	if len(plan.Slots) < 2 {
+	if len(plan.Slots) < 3 || plan.Slots[1].Duration != 30*time.Minute {
 		t.Errorf("the flatness rule stopped separating the arrival: %+v", plan.Slots)
 	}
 }
@@ -866,28 +895,32 @@ func TestAZeroLengthTouchKeepsItsBoundary(t *testing.T) {
 	opt.StartSoc = 98.97
 	opt.Policy.ClampSoc = true
 
-	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01)
+	// The first step stays where the battery is and always gets a window of
+	// its own, so the touch is on the second step, where only the care mark
+	// can keep it apart.
+	sch := steps(15*time.Minute, 0.01, 0.01, 0.01, 0.01, 0.01)
 	targetKWh := target / 100 * opt.CapacityKWh
 	for i := range sch.Steps {
-		pct := target + 0.01*float64(i)
+		pct := opt.StartSoc
+		if i > 0 {
+			pct = target + 0.01*float64(i-1)
+		}
 		v := pct / 100 * opt.CapacityKWh
 		sch.Steps[i].PredictedSocKWh = &v
 	}
-	// enforced_step 0 with enforced_hold_steps 0: only the first step is
-	// constrained.
-	sch.Steps[0].CareTargetKWh = &targetKWh
+	// enforced_hold_steps 0: only the touch step is constrained.
+	sch.Steps[1].CareTargetKWh = &targetKWh
 
 	plan, err := Build(sch, opt)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if plan.Slots[0].Duration != 15*time.Minute {
-		t.Fatalf("the touch was merged with what follows: first slot lasts %s, %+v",
-			plan.Slots[0].Duration, plan.Slots)
+	if len(plan.Slots) < 3 || plan.Slots[1].Duration != 15*time.Minute {
+		t.Fatalf("the touch was merged with what follows: %+v", plan.Slots)
 	}
-	if plan.Slots[0].TargetSoc < target-1e-9 {
+	if plan.Slots[1].TargetSoc < target-1e-9 {
 		t.Errorf("the touch window targets %.4f%%, below the %.1f%% it was constrained to",
-			plan.Slots[0].TargetSoc, target)
+			plan.Slots[1].TargetSoc, target)
 	}
 }
 
@@ -917,5 +950,392 @@ func TestClampKeysSeparateTheTwoLimits(t *testing.T) {
 	down := clampKey(opt.Battery.MinSoc+5, 15)
 	if up == down {
 		t.Errorf("both clamps have key %q", up)
+	}
+}
+
+// TestAPlannedHoldDoesNotFollowSocJitter pins that the window boundaries of
+// a planned hold do not depend on the measured state of charge.
+//
+// The first step is the only one that starts from the measurement, and the
+// optimiser's prediction for it is often the very reading it was solved from.
+// A hundredth of a percent of telemetry jitter used to flip it between exactly
+// flat (merged into the hold behind it) and not (a window of its own), so the
+// number of windows changed every minute, every later slot moved up or down
+// one index, and the GX was rewritten in full each time. The same flip
+// happened at the edge of the drift tolerance, and before the hold had
+// started as well as during it. Crossing the re-anchor limit itself is a
+// documented exception; see keepApart.
+func TestAPlannedHoldDoesNotFollowSocJitter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+	}{
+		{"in progress", testNow.Add(5 * time.Minute)},
+		{"about to start", testNow.Add(-5 * time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := baseOptions()
+			opt.Now = tc.now
+			limit := reanchorLimit(opt)
+
+			// An hour of planned hold at 86.55%, stored the way the
+			// optimiser publishes it, then a charge and a hold at a new level.
+			sch := steps(15*time.Minute, 0, 0, 0, 0, -4, 0, 0)
+			hold := float64(float32(86.55)) / 100 * opt.CapacityKWh
+			for i := range sch.Steps {
+				v := hold
+				if i >= 4 {
+					v = hold + float64(i-3)*0.9
+				}
+				sch.Steps[i].PredictedSocKWh = &v
+			}
+			predicted, ok := sch.Steps[0].PredictedSocPercent(opt.CapacityKWh)
+			if !ok {
+				t.Fatal("the hold has no predicted state of charge")
+			}
+
+			// Exactly the prediction, a telemetry step either side, both
+			// sides of the drift tolerance, and just inside the re-anchor
+			// limit.
+			var want []victron.Slot
+			for _, soc := range []float64{
+				predicted, predicted - 0.01, predicted + 0.01, 86.54, 86.56,
+				predicted - 0.09, predicted - 0.11, predicted - limit + 0.01,
+			} {
+				opt.StartSoc = soc
+				plan, err := Build(sch, opt)
+				if err != nil {
+					t.Fatalf("build at %.4f%%: %v", soc, err)
+				}
+				if want == nil {
+					want = plan.Slots
+					// The first step is its own window, and the rest of
+					// the hold is one more.
+					if len(want) < 2 || want[0].Duration != 15*time.Minute || want[1].Duration != 45*time.Minute {
+						t.Fatalf("want the first step apart from the rest of the hold, got %+v", want)
+					}
+					continue
+				}
+				if !reflect.DeepEqual(plan.Slots, want) {
+					t.Errorf("measured %.4f%% changed the windows:\n got  %+v\n want %+v", soc, plan.Slots, want)
+				}
+			}
+		})
+	}
+}
+
+// slotBoundaries is the part of a set of windows that decides which slot
+// index each one is written to.
+func slotBoundaries(slots []victron.Slot) []string {
+	out := make([]string, len(slots))
+	for i, s := range slots {
+		out[i] = s.Start.UTC().Format(time.RFC3339) + "+" + s.Duration.String()
+	}
+	return out
+}
+
+// TestACareArrivalAfterTheActiveStepKeepsItsWindow pins that the hold after
+// the step in progress keeps its arrival apart whether or not the step in
+// progress takes its own prediction. When it does not, the battery enters the
+// hold below the care target, and merged into the dwell the controller would
+// spend the whole hold climbing.
+func TestACareArrivalAfterTheActiveStepKeepsItsWindow(t *testing.T) {
+	const target = 99.0
+	opt := baseOptions()
+	opt.Now = testNow.Add(5 * time.Minute)
+	opt.Policy.ClampSoc = true
+
+	sch := steps(15*time.Minute, 0.5, 0, 0, 0, 0)
+	targetKWh := target / 100 * opt.CapacityKWh
+	for i := range sch.Steps {
+		v := targetKWh
+		sch.Steps[i].PredictedSocKWh = &v
+		if i > 0 {
+			kwh := targetKWh
+			sch.Steps[i].CareTargetKWh = &kwh
+		}
+	}
+	for _, soc := range []float64{99.2, 98.99} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		if len(plan.Slots) != 3 || plan.Slots[1].Duration != 15*time.Minute {
+			t.Errorf("measured %.2f%%: want the active step, the arrival and the dwell apart, got %+v", soc, plan.Slots)
+		}
+	}
+}
+
+// TestAHoldAfterAZeroExchangeWindowDoesNotFollowSocJitter: a SELFCONSUME
+// window carries the measured state of charge forward, so the first planned
+// hold behind it starts from the measurement just like a first step does.
+func TestAHoldAfterAZeroExchangeWindowDoesNotFollowSocJitter(t *testing.T) {
+	opt := zxOptions()
+
+	sch := flag(steps(15*time.Minute, 0, 0, 0, 0), 0)
+	for i := range sch.Steps {
+		v := 0.5 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+
+	var want []string
+	for _, soc := range []float64{50, 49.99, 50.01} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		if plan.ZeroExchangeSteps != 1 {
+			t.Fatalf("the first step was not written as zero exchange: %+v", plan.Steps[0])
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestAnActiveStepKeepsItsWindowWhetherOrNotItsPredictionIsTaken pins the
+// same for the powered step in progress: whether its end point is taken from
+// the optimiser follows the measurement, so its window boundary must not.
+func TestAnActiveStepKeepsItsWindowWhetherOrNotItsPredictionIsTaken(t *testing.T) {
+	opt := baseOptions()
+	opt.Now = testNow.Add(5 * time.Minute)
+
+	sch := steps(15*time.Minute, 0.5, 0.5)
+	v := 50.5 / 100 * opt.CapacityKWh
+	sch.Steps[0].PredictedSocKWh = &v
+
+	var want []string
+	for _, soc := range []float64{50.5, 50.49} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		if soc == 50.49 && plan.Steps[0].Reanchored {
+			t.Error("a prediction that reverses the planned discharge was taken")
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestAHoldAfterAPredictionFreeStepDoesNotFollowSocJitter: an idle step
+// without a prediction carries the measured state of charge forward, so the
+// planned hold behind it must not merge into it on one reading and not on
+// the next.
+func TestAHoldAfterAPredictionFreeStepDoesNotFollowSocJitter(t *testing.T) {
+	opt := baseOptions()
+	sch := steps(15*time.Minute, 0, 0, 0, 0)
+	for i := 1; i < len(sch.Steps); i++ {
+		v := 0.5 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	var want []string
+	for _, soc := range []float64{50, 49.99, 50.01} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestTheRunBehindTheActiveStepIsCutTheSameWayEitherWay: whether the step in
+// progress takes its prediction follows the measurement, so the run behind it
+// must be cut the same way in both cases. Behind a re-anchored step it has
+// always been merged on its own first step's power; a step kept apart for a
+// rejected prediction gets the same.
+func TestTheRunBehindTheActiveStepIsCutTheSameWayEitherWay(t *testing.T) {
+	opt := baseOptions()
+	opt.Now = testNow.Add(5 * time.Minute)
+	opt.Policy.ClampSoc = true
+
+	for _, run := range [][]float64{
+		{0.41, 0.59},
+		{0.5, 0.59},
+		{0.40, 0.56, 0.65, 0.47, 0.65, 0.47},
+	} {
+		var want []string
+		for _, predictedPct := range []float64{49.9, 52} {
+			kw := []float64{0.48}
+			for i := 0; i < 40; i++ {
+				kw = append(kw, run[i%len(run)])
+			}
+			sch := steps(15*time.Minute, kw...)
+			v := predictedPct / 100 * opt.CapacityKWh
+			sch.Steps[0].PredictedSocKWh = &v
+
+			plan, err := Build(sch, opt)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if taken := predictedPct < 50; plan.Steps[0].Reanchored != taken {
+				t.Fatalf("predicted %.1f%%: re-anchored = %v, want %v", predictedPct, plan.Steps[0].Reanchored, taken)
+			}
+			got := slotBoundaries(plan.Slots)
+			if want == nil {
+				want = got
+				continue
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("run %v: taking the active prediction or not cut it differently:\n taken    %v\n rejected %v", run, want, got)
+			}
+		}
+	}
+}
+
+// TestARejectedHoldDoesNotStandInForTheMeasurementTracking: a hold whose
+// prediction is not taken keeps the measured state of charge as its target,
+// so the first hold behind it that does take its prediction still starts from
+// the measurement and is kept apart too.
+func TestARejectedHoldDoesNotStandInForTheMeasurementTracking(t *testing.T) {
+	opt := baseOptions()
+	opt.Policy.SocTolerancePct = 0.05 // the re-anchor limit
+
+	sch := steps(15*time.Minute, 0, 0, 0, 0, 0, 0)
+	for i, pct := range []float64{50.12, 50.12, 50, 50, 50, 50} {
+		v := pct / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	var want []string
+	for _, soc := range []float64{50, 49.99, 50.01} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			// The rejected holds merge with each other rather than
+			// spending a slot each.
+			if len(got) != 3 {
+				t.Errorf("want the rejected holds, the first taken one and the rest, got %v", got)
+			}
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestATopHoldDeclineDoesNotMoveTheWindowsBehindIt: whether the active step
+// self-consumes or is declined as a hold at the top follows the measured
+// state of charge. Its own strategy may change with it; the windows behind
+// it must not move.
+func TestATopHoldDeclineDoesNotMoveTheWindowsBehindIt(t *testing.T) {
+	opt := zxOptions()
+	opt.Now = testNow.Add(5 * time.Minute)
+	opt.Policy.ClampSoc = true
+
+	sch := flag(steps(15*time.Minute, 0, 0, 0, 0), 0)
+	for i := range sch.Steps {
+		v := 99.89 / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	var want []string
+	for _, soc := range []float64{99.89, 99.90} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		if declined := soc >= topHoldPct; (plan.Steps[0].ZeroExchangeDeclined == DeclinedTopHold) != declined {
+			t.Fatalf("measured %.2f%%: declined = %q, want declined %v", soc, plan.Steps[0].ZeroExchangeDeclined, declined)
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestAPlannedTopHoldIsAnOrdinaryPlannedHold: a flagged hold the optimiser
+// itself planned at the top is declined on every reading, so it is kept apart
+// like any other planned hold and the windows behind it do not move.
+func TestAPlannedTopHoldIsAnOrdinaryPlannedHold(t *testing.T) {
+	opt := zxOptions()
+	opt.Now = testNow.Add(5 * time.Minute)
+	opt.Policy.ClampSoc = true
+
+	sch := flag(steps(15*time.Minute, 0, 0, -2, -2), 0, 1)
+	for i := range sch.Steps {
+		v := opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &v
+	}
+	var want []string
+	for _, soc := range []float64{100, 99.99} {
+		opt.StartSoc = soc
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", soc, err)
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("measured %.2f%% moved the windows: got %v, want %v", soc, got, want)
+		}
+	}
+}
+
+// TestABoundaryKeptApartNeverCostsCoverage: with a tight slot budget, or a
+// start the optimiser predicted rather than one that was measured, a planned
+// hold is written as one window, as it always was.
+func TestABoundaryKeptApartNeverCostsCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		slots  int
+	}{
+		{"one slot, measured start", StartSocMeasured, 1},
+		{"predicted start", StartSocPredicted, 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := baseOptions()
+			opt.StartSocSource = tc.source
+			opt.MaxSlots = tc.slots
+			sch := steps(15*time.Minute, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+			for i := range sch.Steps {
+				v := 0.5 * opt.CapacityKWh
+				sch.Steps[i].PredictedSocKWh = &v
+			}
+			plan, err := Build(sch, opt)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if plan.TruncatedSteps != 0 || len(plan.Slots) != 1 || !plan.LastSlotEnd.Equal(testNow.Add(3*time.Hour)) {
+				t.Errorf("want the whole hold in one window, got %d slots ending %s, %d steps truncated",
+					len(plan.Slots), plan.LastSlotEnd, plan.TruncatedSteps)
+			}
+		})
 	}
 }

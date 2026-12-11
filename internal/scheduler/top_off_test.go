@@ -2,11 +2,13 @@ package scheduler
 
 import (
 	"math"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/nberlee/mimirheim-victron-executor/internal/config"
 	"github.com/nberlee/mimirheim-victron-executor/internal/mimirheim"
+	"github.com/nberlee/mimirheim-victron-executor/internal/victron"
 )
 
 // topOffOptions is a 50 kWh battery a little below full, with top-off on.
@@ -221,5 +223,135 @@ func TestTopOffCoversAFullBatteryInTheArrivalStep(t *testing.T) {
 	}
 	if plan.TopOffSteps != 1 || plan.Slots[0].TargetSoc != 100 {
 		t.Fatalf("top-off steps = %d, first target %.2f; want 1 and 100", plan.TopOffSteps, plan.Slots[0].TargetSoc)
+	}
+}
+
+// TestTopOffDoesNotMoveTheWindowsBehindTheHold: whether top-off applies
+// follows the measured state of charge, at from_soc. The climb it writes
+// replaces a step in progress that is kept apart anyway, and the hold behind
+// it must be cut the same way on both sides, or every later slot moves.
+func TestTopOffDoesNotMoveTheWindowsBehindTheHold(t *testing.T) {
+	opt := topOffOptions()
+	opt.CapacityKWh = 32
+	opt.Now = testNow.Add(time.Minute)
+	opt.Policy.ClampSoc = true
+
+	sch := steps(15*time.Minute, -4, 0, 0, 0, 0, 1.5, 1.5)
+	soc := []float64{100, 100, 100, 100, 100, 99.2, 98.4}
+	for i := range sch.Steps {
+		kwh := soc[i] / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &kwh
+	}
+	var want []string
+	for _, start := range []float64{opt.Policy.TopOff.FromSoc - 0.01, opt.Policy.TopOff.FromSoc} {
+		opt.StartSoc = start
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", start, err)
+		}
+		if topOff := start >= opt.Policy.TopOff.FromSoc; (plan.TopOffSteps > 0) != topOff {
+			t.Fatalf("at %.2f%%: top-off steps = %d, want top-off %v", start, plan.TopOffSteps, topOff)
+		}
+		got := slotBoundaries(plan.Slots)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("at %.2f%% the windows moved: got %v, want %v", start, got, want)
+		}
+	}
+}
+
+// TestTopOffOfAHoldDoesNotMoveTheWindowsBehindIt is the same where top-off
+// replaces an idle step: the hold behind it must be cut as it is when the
+// replaced step holds and takes its prediction.
+func TestTopOffOfAHoldDoesNotMoveTheWindowsBehindIt(t *testing.T) {
+	opt := topOffOptions()
+	opt.CapacityKWh = 32
+	opt.Now = testNow.Add(time.Minute)
+	opt.Policy.ClampSoc = true
+	opt.Policy.TopOff.FromSoc = 99
+
+	sch := steps(15*time.Minute, 0, 0, 0, 0, 1.5, 1.5)
+	soc := []float64{100, 100, 100, 100, 99.2, 98.4}
+	for i := range sch.Steps {
+		kwh := soc[i] / 100 * opt.CapacityKWh
+		sch.Steps[i].PredictedSocKWh = &kwh
+	}
+	var want []victron.Slot
+	for _, start := range []float64{opt.Policy.TopOff.FromSoc - 0.01, opt.Policy.TopOff.FromSoc} {
+		opt.StartSoc = start
+		plan, err := Build(sch, opt)
+		if err != nil {
+			t.Fatalf("build at %.2f%%: %v", start, err)
+		}
+		if topOff := start >= opt.Policy.TopOff.FromSoc; (plan.TopOffSteps > 0) != topOff {
+			t.Fatalf("at %.2f%%: top-off steps = %d, want top-off %v", start, plan.TopOffSteps, topOff)
+		}
+		if want == nil {
+			want = plan.Slots
+			continue
+		}
+		if !reflect.DeepEqual(slotBoundaries(plan.Slots), slotBoundaries(want)) {
+			t.Errorf("at %.2f%% the windows moved: got %v, want %v", start, slotBoundaries(plan.Slots), slotBoundaries(want))
+		}
+		for i := range want {
+			if plan.Slots[i].TargetSoc != want[i].TargetSoc {
+				t.Errorf("at %.2f%% window %d targets %.4f%%, want %.4f%%", start, i, plan.Slots[i].TargetSoc, want[i].TargetSoc)
+			}
+		}
+	}
+}
+
+// TestTopOffKeepsTheBoundariesOfTheClimbItReplaces covers climbs of several
+// steps on both sides of from_soc: a hold inside the climb that would be kept
+// apart without top-off, and an idle step between two charges whose
+// prediction is judged on the trajectory it was planned on, not on the full
+// battery top-off writes in front of it.
+func TestTopOffKeepsTheBoundariesOfTheClimbItReplaces(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kw       []float64
+		soc      []float64
+		exportAt int
+	}{
+		{"sub-deadband holds inside the climb", []float64{-4, -0.04, -0.04, 0, 0}, []float64{99.94, 99.97, 100, 100, 100}, -1},
+		{"an idle step between two charges", []float64{-0.5, 0, -4, 0, 0}, []float64{97.03125, 97.03125, 100, 100, 100}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := topOffOptions()
+			opt.CapacityKWh = 32
+			opt.Now = testNow.Add(time.Minute)
+			opt.Policy.ClampSoc = true
+
+			sch := steps(15*time.Minute, tc.kw...)
+			for i := range sch.Steps {
+				kwh := tc.soc[i] / 100 * opt.CapacityKWh
+				sch.Steps[i].PredictedSocKWh = &kwh
+			}
+			if tc.exportAt >= 0 {
+				sch.Steps[tc.exportAt].GridExport = 1
+			}
+			var want []string
+			for _, start := range []float64{opt.Policy.TopOff.FromSoc - 0.01, opt.Policy.TopOff.FromSoc} {
+				opt.StartSoc = start
+				plan, err := Build(sch, opt)
+				if err != nil {
+					t.Fatalf("build at %.2f%%: %v", start, err)
+				}
+				if topOff := start >= opt.Policy.TopOff.FromSoc; (plan.TopOffSteps > 0) != topOff {
+					t.Fatalf("at %.2f%%: top-off steps = %d, want top-off %v", start, plan.TopOffSteps, topOff)
+				}
+				got := slotBoundaries(plan.Slots)
+				if want == nil {
+					want = got
+					continue
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("at %.2f%% the windows moved: got %v, want %v", start, got, want)
+				}
+			}
+		})
 	}
 }

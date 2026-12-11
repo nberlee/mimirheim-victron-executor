@@ -55,6 +55,9 @@ type ProjectedStep struct {
 	// measured state of charge plus the planned power for the time left.
 	// See activeReanchor.
 	Reanchored bool `json:"reanchored,omitempty"`
+	// apart marks a step pack always writes as a window of its own. See
+	// keepApart.
+	apart bool
 	// CatchUpKW is the average AC power the step in progress needs, from
 	// the measured state of charge, to reach its target in the time left.
 	// Set only on a reanchored step.
@@ -256,6 +259,9 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 	if err != nil {
 		return plan, err
 	}
+	if topOff != nil {
+		keepApartAsWithoutTopOff(projected, steps, opt, zeroExchange)
+	}
 	plan.Warnings = append(plan.Warnings, warnings...)
 	plan.Steps = projected
 	plan.ProjectedSteps = len(projected)
@@ -272,6 +278,19 @@ func Build(sch mimirheim.Schedule, opt Options) (Plan, error) {
 		}
 	}
 	slots, truncated, packWarnings, zeroExchangeSlots := pack(projected, maxSlots, opt.MergePowerToleranceKW)
+	if truncated > 0 {
+		// A window kept apart buys stable slot indices with a slot. When
+		// the plan does not fit, coverage comes first: if packing without
+		// those boundaries drops fewer steps, that is what is written.
+		loose := make([]ProjectedStep, len(projected))
+		copy(loose, projected)
+		for i := range loose {
+			loose[i].apart = false
+		}
+		if s, t, w, z := pack(loose, maxSlots, opt.MergePowerToleranceKW); t < truncated {
+			slots, truncated, packWarnings, zeroExchangeSlots = s, t, w, z
+		}
+	}
 	plan.Slots = slots
 	plan.ZeroExchangeSlots = zeroExchangeSlots
 	plan.TruncatedSteps = truncated
@@ -515,6 +534,10 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *tim
 	out := make([]ProjectedStep, 0, len(steps))
 
 	soc := opt.StartSoc
+	// Whether soc still follows the measured state of charge rather than a
+	// state of charge the optimiser planned. See keepApart. A start taken
+	// from the optimiser's own prediction is the plan already.
+	measured := opt.StartSocSource != StartSocPredicted
 	// The largest disagreement between the optimiser's own state of charge
 	// and this executor's projection of it, reported once per plan rather
 	// than per step.
@@ -549,6 +572,17 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *tim
 			ps.Intent = IntentCharge
 			ps.TopOff = true
 			ps.Strategy, ps.Restrictions, ps.AllowGridFeedIn = window(ps, s, opt)
+			// Build normally replaces the marks of a plan with top-off by
+			// those of the same plan without it; see
+			// keepApartAsWithoutTopOff. This is what remains when that plan
+			// cannot be projected: the tracking goes on as it would have
+			// through the step top-off replaces - through a charge, and not
+			// past an idle step that would have taken its prediction.
+			if classify(s, opt) == IntentIdle {
+				if predicted, ok := s.PredictedSocPercent(opt.CapacityKWh); ok && math.Abs(predicted-soc) <= reanchorLimit(opt) {
+					measured = false
+				}
+			}
 			soc = ps.SocEnd
 			out = append(out, ps)
 			continue
@@ -585,6 +619,8 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *tim
 		}
 
 		drift, hasDrift := 0.0, false
+		// Whether this idle step's target is the optimiser's prediction.
+		taken := false
 		if ps.Intent == IntentIdle {
 			// Below the deadband the power is optimiser noise, not a plan,
 			// so integrating it would make the target SOC of an idle window
@@ -611,6 +647,7 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *tim
 				drift, hasDrift = math.Abs(predicted-soc), true
 				if drift <= reanchorLimit(opt) {
 					ps.SocEnd = predicted
+					taken = true
 				}
 			}
 		} else {
@@ -710,6 +747,29 @@ func project(steps []mimirheim.Step, opt Options, zeroExchange bool, topOff *tim
 
 		ps.Strategy, ps.Restrictions, ps.AllowGridFeedIn = window(ps, s, opt)
 
+		// A hold whose prediction is not taken keeps the measured projection
+		// as its target, which is flat by construction, so it is not kept
+		// apart and a run of them merges into one window. The first hold
+		// that takes its prediction is, and from there the projection
+		// follows the plan.
+		//
+		// A flagged step declined because of where the measured state of
+		// charge is - at the top, or out of range when self-consuming - is
+		// a SELFCONSUME window on the next reading, so it neither counts as
+		// one nor ends the tracking: the hold behind it is kept apart either
+		// way. A hold at the top that the optimiser itself planned is
+		// declined on every reading and is an ordinary planned hold.
+		declinedOnMeasurement := ps.ZeroExchangeDeclined == DeclinedDemoted
+		if ps.ZeroExchangeDeclined == DeclinedTopHold {
+			predicted, ok := s.PredictedSocPercent(opt.CapacityKWh)
+			declinedOnMeasurement = !ok || predicted < topHoldPct
+		}
+		if measured && !declinedOnMeasurement && keepApart(ps, s, opt) && (ps.Intent != IntentIdle || taken) {
+			ps.apart = true
+			if ps.Intent == IntentIdle {
+				measured = false
+			}
+		}
 		soc = ps.SocEnd
 		out = append(out, ps)
 	}
@@ -1038,6 +1098,91 @@ func flatHold(s ProjectedStep) bool {
 	return holdsItsSoc(s) && math.Abs(s.SocEnd-s.SocStart) <= socHoldEpsilon
 }
 
+// keepApartAsWithoutTopOff marks the steps of a projection with top-off
+// applied apart exactly where the same plan without top-off marks them.
+//
+// Whether top-off applies follows the measured state of charge, at from_soc,
+// and it rewrites the whole climb. The targets of the climb change with it
+// anyway; the window boundaries must not, or every slot after the climb
+// moves one index. Deciding them on the plan without top-off makes them the
+// same on both sides of from_soc. If that projection cannot be built - top-off
+// exists partly because a climb integrated from a measured full battery can
+// project past the maximum - the top-off projection keeps its own marks.
+func keepApartAsWithoutTopOff(projected []ProjectedStep, steps []mimirheim.Step, opt Options, zeroExchange bool) {
+	plain, _, err := project(steps, opt, zeroExchange, nil)
+	if err != nil {
+		return
+	}
+	apart := make(map[time.Time]bool, len(plain))
+	for _, ps := range plain {
+		apart[ps.Start] = ps.apart
+	}
+	for i := range projected {
+		projected[i].apart = apart[projected[i].Start]
+	}
+}
+
+// keepApart reports whether a step is one pack must write as a window of its
+// own while the projection it starts from still follows the measured state
+// of charge: a TARGETSOC step the optimiser published a predicted state of
+// charge for, that holds or is in progress. project asks only until the
+// first hold that takes its prediction as its target, so at most the step in
+// progress and that hold are kept apart. A hold whose prediction is not taken
+// keeps the measured projection as its target, which is flat by construction,
+// so it is not kept apart and a run of them merges into one window.
+//
+// Until a hold takes its target from the optimiser, every target is the
+// measured state of charge carried forward - through the step in progress,
+// zero-exchange windows, idle steps without a prediction, powered steps - so
+// whether pack merges the first planned hold into the window behind it would
+// follow the measurement: flat or not, inside the drift tolerance or not,
+// dwelling or climbing. For the step in progress it is also whether its own
+// prediction is taken, which decides what the hold after it starts from. The
+// measured state of charge flickers by a hundredth of a percent between
+// evaluations, and the optimiser's prediction is often the very float32
+// reading it was solved from, so the exact flatness test flipped once a
+// minute. Each flip merged the step into the hold or split it off again,
+// which changed the number of windows and shifted every later slot index, so
+// the GX was rewritten in full every minute.
+//
+// Kept apart, the window boundaries are a function of the plan alone, and the
+// step's target is reached by the end of the step, so an arrival is never
+// stretched across the window behind it. The price is a slot or two. The
+// window behind one is merged on its own first step's power, as the window
+// behind a re-anchored step always was, so the run behind the step in
+// progress is cut the same way whether or not that step took its prediction. Holds
+// without a prediction are not affected: their target is the projection
+// itself, so they are flat by construction and merge the same way whatever
+// the measurement. Powered steps that have not started merge on power alone.
+//
+// Six things stay measurement-dependent, all thresholds on a measurement
+// rather than an equality the plan builds in. One is the re-anchor limit: a
+// disagreement that large is reported as drift, the targets behind it move by
+// up to the limit on either side, and the windows after it can be cut
+// differently too. Another is a threshold a powered step's integrated
+// projection crosses, such as the care target: the state of charge there is a
+// genuine forecast, and a different forecast is allowed a different window.
+// Another is top-off, which engages at from_soc on the measured state of
+// charge and rewrites the whole climb; Build keeps the marks of the plan
+// without it, but top-off merges the climb on its own terms. Another is
+// clamp_soc: a step whose projection leaves the allowed range by
+// more than the tolerance is clamped back into it, which turns a flat step
+// into a recovery with its own deadline. The last two are the guards on a
+// flagged step - the top hold, and the
+// demotion of a step that would self-consume below the allowed range: on one
+// side of them the step is TARGETSOC and on the other SELFCONSUME, which
+// changes the window itself. Keeping such a step apart would instead leave a
+// SELFCONSUME window whose target, which the controller ignores, moves every
+// evaluation.
+func keepApart(ps ProjectedStep, s mimirheim.Step, opt Options) bool {
+	predicted, ok := s.PredictedSocPercent(opt.CapacityKWh)
+	if !ok || math.IsNaN(predicted) || math.IsInf(predicted, 0) {
+		return false
+	}
+	return (holdsItsSoc(ps) || ps.InProgress) &&
+		ps.Strategy == victron.StrategyTargetSoc && !ps.ZeroExchange && !ps.TopOff
+}
+
 // pack merges neighbouring steps that ask for the same window and turns them
 // into Victron slots.
 //
@@ -1083,6 +1228,7 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 		reanchored bool
 		topOff     bool
 		standalone bool
+		apart      bool
 	}
 	var groups []group
 	for _, s := range steps {
@@ -1105,10 +1251,10 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			sameShape = sameShape && g.zero == s.ZeroExchange
 			// The re-anchored step in progress asks for its own end point by
 			// its own end. Merged with the next step, the controller would
-			// spread the catch-up over the longer window instead.
-			if g.reanchored || s.Reanchored {
-				sameShape = false
-			}
+			// spread the catch-up over the longer window instead. A step
+			// keepApart marked is a window of its own for the reasons given
+			// there.
+			forced := g.reanchored || s.Reanchored || g.apart || s.apart
 			// A top-off window charges at the gap divided by the time left
 			// in the window, so the step in progress keeps its own short
 			// window: merged into a long one, the rate would be a trickle
@@ -1128,7 +1274,11 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 				sameShape = g.strategy == s.Strategy && g.restrict == s.Restrictions && g.feedIn == s.AllowGridFeedIn
 				samePower = true
 			}
-			if sameShape && contiguous && samePower {
+			// The window behind a forced boundary is merged on its own first
+			// step's power, as the window behind a re-anchored step always
+			// was, so the run behind it is cut the same way whether or not
+			// the step in front of it took its prediction.
+			if sameShape && contiguous && samePower && !forced {
 				g.end = s.End()
 				g.target = s.SocEnd
 				g.steps++
@@ -1143,6 +1293,7 @@ func pack(steps []ProjectedStep, maxSlots int, powerTolerance float64) ([]victro
 			socStart: s.SocStart, steps: 1, zero: s.ZeroExchange,
 			reanchored: s.Reanchored,
 			topOff:     s.TopOff, standalone: s.TopOff && s.InProgress,
+			apart: s.apart,
 		})
 	}
 
